@@ -192,8 +192,10 @@ moved. Each PDF, Word and PowerPoint file follows one path:
    bare number on a page's first or last line. A body line that repeats an
    edge line stays. The anchors are GIS/data
    filenames (`.tif`, `.tiff`, `.shp`, `.nc`, `.gpkg`, `.csv`), signed
-   formatted numbers such as `-330.9` or `59,494`, integers of three or
-   more digits, percentages such as `60%`, and one- or two-digit integers
+   formatted numbers such as `-330.9` or `59,494` (one whose degree sign is
+   drawn as a raised letter o, alone or before a temperature or compass
+   letter, is read as if written with `°`), integers of three or more digits,
+   percentages such as `60%`, and one- or two-digit integers
    followed by a unit of measure such as `10 mm` or `5 kg/m3` (written without
    the space and with the unit in lower case, so `10 MM` matches `10mm`; a bare
    list marker or line number has no unit and is no anchor). A value and its

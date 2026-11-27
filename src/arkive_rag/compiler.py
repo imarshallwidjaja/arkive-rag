@@ -178,7 +178,9 @@ _WRAPPED_PREFIX = re.compile(r"([A-Za-z0-9_.-]+)[ \t]*\n?[ \t]*\Z")
 WRAPPED_FILENAME_FRAGMENTS = 6
 # A leading `-` is a sign only when it does not join two tokens, as in `2016-2017`.
 _SIGN = r"(?:(?<![\w-])-)?"
-_FORMATTED_NUMBER = re.compile(rf"{_SIGN}\b\d+(?:[.,]\d+)+\b")
+# A degree sign drawn as a raised `o`, alone or before a temperature or compass letter, ends a
+# formatted number as `°` would, so its integer part never stands alone as a long integer.
+_FORMATTED_NUMBER = re.compile(rf"{_SIGN}\b\d+(?:[.,]\d+)+(?:\b|(?=o[CFNSEW]?\b))")
 _LONG_INTEGER = re.compile(rf"{_SIGN}\b\d{{3,}}\b")
 _THOUSANDS_COMMA = re.compile(r"(?<=\d),(?=\d{3}(?!\d))")
 # A number ends where neither a word character nor punctuation joined to one follows, so

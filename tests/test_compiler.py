@@ -537,6 +537,32 @@ def test_fidelity_anchors_keep_signs_and_short_filenames() -> None:
     assert missing_anchors(1, captioned, (), numbers) == []
 
 
+def test_a_degree_sign_drawn_as_a_raised_o_ends_a_formatted_number() -> None:
+    _, numbers = fidelity_anchors("Bearing (\u2212148.37o) in 2019")
+
+    def missing(transcript: str) -> list[str]:
+        return missing_anchors(1, page(block("paragraph", transcript)), (), numbers)
+
+    assert numbers == {"-148.37", "2019"}
+    assert missing("Bearing (-148.37\u00b0) in 2019") == []
+    assert missing("Bearing (-148\u00b0) in 2019") == ["-148.37"]
+    assert missing("Bearing (148.37\u00b0) in 2019") == ["-148.37"]
+    assert fidelity_anchors("Peak 31.5oC at 148.37oE, 2019")[1] == {"31.5", "148.37", "2019"}
+    # An integer of its own beside the value is still its own anchor.
+    assert fidelity_anchors("Sites 148 at 148.37o")[1] == {"148", "148.37"}
+    # The suffix must end the word.
+    assert fidelity_anchors("Code 148.37oCx")[1] == {"148"}
+
+
+def test_a_scaled_transcript_never_satisfies_a_plain_formatted_number() -> None:
+    _, numbers = fidelity_anchors("Distance 1.25 m")
+
+    assert numbers == {"1.25"}
+    for scaled in ("1.25e3", "1.25E-3", "1.25x10^3"):
+        transcript = page(block("paragraph", f"Distance {scaled} m"))
+        assert missing_anchors(1, transcript, (), numbers) == ["1.25"]
+
+
 def test_missing_anchors_accept_verbatim_dotted_identifiers_and_rejoined_filenames() -> None:
     doi = "See https://doi.org/10.1016/j.rse.2025.114694. for 59,494 ha"
     filenames, numbers = fidelity_anchors(doi)
