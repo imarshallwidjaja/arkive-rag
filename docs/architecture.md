@@ -216,7 +216,9 @@ moved. Each PDF, Word and PowerPoint file follows one path:
    check of the retry's transcript, which sends no request: number anchors
    that stand only in the PDF's running pagination, either marked as such by
    the PDF or an unmarked folio that its neighbouring pages corroborate, are
-   taken out of the page's anchors (`running_pagination_numbers`). pdfium
+   taken out of the page's anchors, and a signed four-digit anchor that is the
+   right end of a typographic range the transcript keeps counts as transcribed
+   (`native_page_evidence`, described after the pagination rules). pdfium
    reads the marks and glyph positions from the source bytes once per
    document, page by page, and only when a page reaches this point with a
    numeric anchor and no missing filename; a failed read names the file. The
@@ -262,6 +264,55 @@ moved. Each PDF, Word and PowerPoint file follows one path:
    the rendered native text, has no exempt numbers. Filenames are never
    exempt. Other unmarked text is never exempt, however often it repeats, so a
    deeper plain-text running block keeps its values as anchors.
+
+   pdfium inserts a space into native text where a PDF draws a range such as
+   `2024-2033` as separate text objects with a gap before the hyphen, so native
+   text reads `2024 -2033` and holds the signed anchor `-2033` that a faithful
+   transcript never contains. The same check proves such a range from the
+   page's own drawing and structure tree (`_typographic_ranges`), on a mapped
+   page only, and reads text objects and the structure tree only for a page
+   whose text holds such a candidate. A proven range has four ASCII digits that
+   end a text object after a letter and a space of that object, one space that
+   no text object draws, an ASCII hyphen (U+002D, never a minus sign U+2212 or
+   a dash) that is the only character of its text object, and four ASCII digits
+   that start the next text object and end the number: no digit or letter
+   follows, nor punctuation joined to one (`2033.5`, `2033/12`, `2033.csv`).
+   The left number must be smaller than the right one. All three text objects
+   belong to the page's own content stream. The structure tree must hold them
+   together: one element (a paragraph inside one table cell, say) holds all
+   three marked-content IDs, or three `Span` elements with one parent each hold
+   one. Only marked-content references that pdfium resolves to this page count
+   (`FPDF_StructElement_GetChildMarkedContentID`: an ID on an element or a
+   marked-content reference whose `/Pg` is this page). pdfium does not tell an
+   ID in the page's content from one in a form's stream, so a page that draws
+   any form XObject proves no range, and neither does a tree that reaches one
+   element twice. No part of the range may be part of a data filename, a
+   fragment wrapped onto the next line included. An untagged page, separate
+   table cells, an authored space, a minus sign, or a hyphen drawn with its
+   number proves nothing.
+
+   A missing anchor `-B` then counts as transcribed (it stays in the page's
+   anchor total) only when every `-B` of the page's native text, read as the
+   anchors are read with filenames blanked, is the signed number at the hyphen
+   of one proven range, so a negative value or a minus sign anywhere on the
+   page keeps `-B` required. Every `A` and `B` in the raw native text, as whole
+   numbers joined by any one Unicode punctuation mark or symbol (a fullwidth
+   hyphen or a slash too) with optional whitespace (line breaks included)
+   around it and inside filenames too, must be joined at the hyphen of a proven
+   range, so a pair the page prints anywhere else earns no credit, even when
+   the transcript is faithful or the mark is no dash. For each `A`, the transcript must hold `A-B` with an
+   ASCII hyphen and no space once for each proven range, outside filenames,
+   ending its number and not led by a sign or by punctuation joined to a word.
+   The header rows of a table that opens the page
+   as a continuation never count: section stitching drops them when the section
+   it continues ends in a table, which depends on earlier pages, so they are
+   left out even when no table precedes, a deliberate miss for a range kept only
+   there. The endpoint `B` alone, an en dash in place of the proven hyphen, or a
+   pair the source does not prove never counts. The rule cannot tell a range
+   from a negative number drawn the same way inside one element, a separate
+   hyphen object after a pdfium-generated space and before a larger number, nor
+   an ID in a form's stream that a structure element on a page drawing no form
+   claims as if it were the page's.
 4. **Stitch sections.** `assemble_sections` keeps a heading stack (levels 1-4;
    a heading with level 0 counts as level 2) and starts a section at every
    heading; text before the first heading is `Overview`. A table block keeps

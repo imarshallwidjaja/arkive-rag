@@ -27,11 +27,13 @@ from arkive_rag.compiler import (
     OBSERVE_BATCH_CHARS,
     BatchSection,
     FilenameAnchor,
+    NativePageEvidence,
     ObserveSections,
     PageTranscription,
     Part,
     SectionDraft,
     SourceFile,
+    TypographicRange,
     assemble_sections,
     bind_document,
     compile_corpus,
@@ -46,6 +48,7 @@ from arkive_rag.compiler import (
     locate_quote,
     metadata_date,
     missing_anchors,
+    native_page_evidence,
     observation_batches,
     observe_document,
     parse_markdown_blocks,
@@ -54,7 +57,6 @@ from arkive_rag.compiler import (
     read_source,
     render_pdf,
     render_source,
-    running_pagination_numbers,
     section_pieces,
     split_table_block,
     strip_furniture,
@@ -105,10 +107,13 @@ from tests.support import (
     PdfRun,
     PlacedLine,
     ScriptedOpenAI,
+    StructureElement,
+    TaggedRun,
     sec,
     write_docx,
     write_flat_presentation,
     write_pdf,
+    write_tagged_pdf,
 )
 
 needs_soffice = pytest.mark.skipif(shutil.which("soffice") is None, reason="LibreOffice missing")
@@ -592,7 +597,7 @@ def test_fidelity_retry_at_high_effort_names_and_recovers_missing_numbers() -> N
         body_text=native,
         webp_bytes=b"RIFF....WEBP",
         prev_context=None,
-        running_pagination=None,
+        native_evidence=None,
     )
 
     assert result == faithful
@@ -617,7 +622,7 @@ def test_fidelity_gate_accepts_the_first_attempt_at_its_own_threshold() -> None:
         body_text=native,
         webp_bytes=b"RIFF....WEBP",
         prev_context=None,
-        running_pagination=None,
+        native_evidence=None,
     )
 
     assert gateway.transcribe_calls == [("low", ())]
@@ -628,7 +633,7 @@ def test_fidelity_gate_fails_loudly_when_a_filename_stays_missing() -> None:
     lossy = page(block("paragraph", "Output raster file, area 59,494 ha."))
     gateway = FakeGateway(page_script=[lossy, lossy])
 
-    def unread_pagination() -> frozenset[str]:
+    def unread_evidence() -> NativePageEvidence:
         raise AssertionError("no exempt number can rescue a page that lost a filename")
 
     with pytest.raises(TranscriptionFidelityError, match=r"memo\.pdf page 7.*thresh\.tif"):
@@ -640,7 +645,7 @@ def test_fidelity_gate_fails_loudly_when_a_filename_stays_missing() -> None:
             body_text=native,
             webp_bytes=b"RIFF....WEBP",
             prev_context=None,
-            running_pagination=unread_pagination,
+            native_evidence=unread_evidence,
         )
     assert gateway.transcribe_calls == [("low", ()), ("high", ("harbour_dry_depth_thresh.tif",))]
 
@@ -750,7 +755,7 @@ def test_running_pagination_needs_a_typed_artifact_count_on_three_pages(tmp_path
     ) -> list[set[str]]:
         data = footer_pdf(tmp_path / f"{name}.pdf", footer, bodies)
         texts = [text for text, _ in render_pdf(data)]
-        return [set(page) for page in running_pagination_numbers(data, texts)]
+        return [set(page.pagination) for page in native_page_evidence(data, texts)]
 
     footer = {"0019", "2024", "52731"}
     none = [set[str]()] * 4
@@ -793,7 +798,7 @@ def test_running_pagination_needs_a_typed_artifact_count_on_three_pages(tmp_path
     data = footer_pdf(tmp_path / "marked.pdf", tagged)
     texts = [text for text, _ in render_pdf(data)]
     texts[1] = texts[1].replace("Closing 620", "Closing 621")
-    proofs = [set(p) for p in running_pagination_numbers(data, texts)]
+    proofs = [set(p.pagination) for p in native_page_evidence(data, texts)]
     assert proofs == [footer, set(), footer, footer]
 
 
@@ -836,7 +841,7 @@ def test_running_pagination_holds_an_unmarked_foot_folio_both_neighbours_continu
         texts = [page.get_textpage().get_text_bounded().replace("\r\n", "\n") for page in document]
         document.close()
         native[name] = texts
-        proofs = running_pagination_numbers(data, texts)
+        proofs = [p.pagination for p in native_page_evidence(data, texts)]
         return {n: set(p) for n, p in enumerate(proofs, 1) if p}
 
     # The last page has no following folio to continue.
@@ -874,6 +879,181 @@ def test_running_pagination_holds_an_unmarked_foot_folio_both_neighbours_continu
     for name, x, crop in (("cut-right", 500, (0, 515)), ("cut-left", 45, (47.5, 595))):
         assert numbers(name, {102: [PlacedLine("102", x, 50)]}, crop=crop) == {100: {"100"}}
         assert native[name][101].endswith("\n102"), name
+
+
+def range_runs(
+    left: str = "Read the Plan 2024", right: str = "2033 for detail."
+) -> list[TaggedRun]:
+    """A range drawn as three text objects, its hyphen alone, with a gap before the hyphen that
+    pdfium reads as a generated space: `Read the Plan 2024 -2033 for detail.`"""
+    return [TaggedRun(left, 0, gap=250), TaggedRun("-", 1), TaggedRun(right, 2)]
+
+
+LINKED_SPANS = (
+    StructureElement(
+        "P",
+        (StructureElement("Link", tuple(StructureElement("Span", (m,)) for m in range(3))),),
+    ),
+)
+
+
+def test_a_tagged_typographic_range_keeps_its_sign_free_transcript(tmp_path: Path) -> None:
+    def read(name: str, structure: Sequence[StructureElement]) -> FakeGateway:
+        data = write_tagged_pdf(tmp_path / f"{name}.pdf", range_runs(), structure)
+        assert render_pdf(data)[0][0] == "Read the Plan 2024 -2033 for detail."
+        transcript = page(block("paragraph", "Read the Plan 2024-2033 for detail."))
+        gateway = FakeGateway(page_script=[transcript, transcript])
+        read_document(SourceFile("plan.pdf", Path("plan.pdf"), "pdf", 0), data, gateway)
+        return gateway
+
+    # Every request is the one the gate sent before: the retry still names the signed value.
+    assert read("linked", LINKED_SPANS).transcribe_calls == [("low", ()), ("high", ("-2033",))]
+    # Without a structure tree that holds the range together, the hyphen may be a sign.
+    with pytest.raises(TranscriptionFidelityError, match=r"plan\.pdf page 1.*-2033"):
+        read("untagged", ())
+
+
+def test_a_typographic_range_needs_one_structure_owner_and_a_lone_generated_separator(
+    tmp_path: Path,
+) -> None:
+    def ranges(
+        name: str,
+        runs: Sequence[TaggedRun],
+        structure: Sequence[StructureElement],
+        *,
+        form: Sequence[TaggedRun] = (),
+    ) -> list[tuple[str, str]]:
+        data = write_tagged_pdf(tmp_path / f"{name}.pdf", runs, structure, form=form)
+        texts = [text for text, _ in render_pdf(data)]
+        return [(r.left, r.right) for r in native_page_evidence(data, texts)[0].ranges]
+
+    def spans(*mcids: int) -> tuple[StructureElement, ...]:
+        return tuple(StructureElement("Span", (m,)) for m in mcids)
+
+    held = (StructureElement("P", (0, 1, 2)),)
+    assert ranges("linked", range_runs(), LINKED_SPANS) == [("2024", "2033")]
+    assert ranges("paragraph", range_runs(), held) == [("2024", "2033")]
+    # Three table cells, or spans of two parents, are not one owner.
+    cells = (StructureElement("TR", tuple(StructureElement("TD", (m,)) for m in range(3))),)
+    split = (StructureElement("P", spans(0, 1)), StructureElement("P", spans(2)))
+    assert ranges("cells", range_runs(), cells) == []
+    assert ranges("split", range_runs(), split) == []
+    assert ranges("untagged", range_runs(), ()) == []
+    # The separator must be one generated space and a hyphen drawn alone; the endpoints whole,
+    # ascending, and the left one ending a run of words.
+    authored = [TaggedRun("Read the Plan 2024 ", 0), TaggedRun("-", 1), TaggedRun("2033 for.", 2)]
+    signed = [TaggedRun("Read the Plan 2024", 0, gap=250), TaggedRun("-2033 for detail.", 1)]
+    lone = [TaggedRun("Read the Plan ", 0), *range_runs("2024")]
+    lone_held = (StructureElement("P", (0, 1, 2, 3)),)
+    assert ranges("authored", authored, held) == []
+    assert ranges("signed", signed, (StructureElement("P", (0, 1)),)) == []
+    assert (
+        ranges("lone", [TaggedRun(r.text, i, r.gap) for i, r in enumerate(lone)], lone_held) == []
+    )
+    assert ranges("descending", range_runs("Read the Plan 2033", "2024 on."), held) == []
+    assert ranges("decimal", range_runs(right="2033.5 m"), held) == []
+    assert ranges("longer", range_runs(right="20334 m"), held) == []
+    # No part of a data filename, a fragment wrapped onto the next line included.
+    wrapped = [*range_runs("Export 2024", "2033-"), TaggedRun("grid.tif", 3, breaks=True)]
+    assert ranges("wrapped", wrapped, (StructureElement("P", (0, 1, 2, 3)),)) == []
+    # Text a form draws has the form's marked-content IDs, not the page's, and the structure
+    # tree does not tell them apart: a page that draws any form proves no range.
+    assert ranges("form", (), held, form=range_runs()) == []
+    assert ranges("beside-form", range_runs(), held, form=[TaggedRun("Seal", breaks=True)]) == []
+
+
+def test_a_kept_typographic_range_satisfies_only_its_own_signed_anchor() -> None:
+    native = "Read the Plan 2024 -2033 for detail. Budget 1997."
+
+    def drawn(text: str) -> tuple[TypographicRange, ...]:
+        """A proven range at every `A -B` of `text`, as a tagged PDF would draw them."""
+        sites = re.finditer(r"(\d{4}) -(\d{4})", text)
+        return tuple(TypographicRange(m[1], m[2], m.start(2) - 1) for m in sites)
+
+    def accepted(
+        transcript: str | PageExtraction,
+        native_text: str = native,
+        ranges: tuple[TypographicRange, ...] | None = None,
+    ) -> bool:
+        extraction = (
+            page(block("paragraph", transcript)) if isinstance(transcript, str) else transcript
+        )
+        evidence = NativePageEvidence(frozenset(), drawn(native_text) if ranges is None else ranges)
+        try:
+            transcribe_with_fidelity(
+                FakeGateway(page_script=[extraction, extraction]),
+                rel_path="plan.pdf",
+                page_number=2,
+                native_text=native_text,
+                body_text=native_text,
+                webp_bytes=b"RIFF....WEBP",
+                prev_context=None,
+                native_evidence=lambda: evidence,
+            )
+        except TranscriptionFidelityError:
+            return False
+        return True
+
+    assert accepted("Read the Plan 2024-2033 for detail. Budget 1997.")
+    assert accepted("Read the Plan (2024-2033) for detail. Budget 1997.")
+    # A lost or changed hyphen or endpoint, or a pair inside a filename or a longer number,
+    # keeps no range.
+    for transcript in (
+        "Read the Plan 2024 2033 for detail. Budget 1997.",
+        "Read the Plan 2024\u20132033 for detail. Budget 1997.",
+        "Read the Plan 2024-2034 for detail. Budget 1997.",
+        "Read the Plan 2024 to 2033 for detail. Budget 1997.",
+        "Read the Plan 2024-20330 for detail. Budget 1997.",
+        "Read the Plan 2024-2033/12 for detail. Budget 1997.",
+        "Read the Plan 2024 in plan_2024-2033.csv for detail. Budget 1997.",
+    ):
+        assert not accepted(transcript), transcript
+    # Another `-2033` on the page, here a minus sign, stays required, and a proof must stand
+    # at the signed number it accounts for.
+    negative = f"{native} Offset \u22122033 m."
+    assert not accepted("Read the Plan 2024-2033 for detail. Budget 1997. Offset 2033 m.", negative)
+    stray = (TypographicRange("2024", "2033", 0),)
+    assert not accepted("Read the Plan 2024-2033 for detail. Budget 1997.", native, stray)
+    padded = (*drawn(native), *stray)
+    twin = "Read the Plan 2024-2033 for detail. 2024-2033. Budget 1997."
+    assert not accepted(twin, native, padded)
+    # Each range the page draws needs its own kept pair.
+    twice = f"{native} Again 2024 -2033."
+    assert not accepted("Plan 2024-2033 for detail. Budget 1997. Again.", twice)
+    assert accepted("Plan 2024-2033 for detail. Budget 1997. Again 2024-2033.", twice)
+    # A pair the page also prints, joined by any one punctuation mark or symbol across any
+    # whitespace, beside any punctuation or inside a filename, keeps no range, even when the
+    # transcript is faithful; a longer number that starts with the pair is no such pair.
+    for printed in (
+        "Archive 2024-2033.",
+        "Archive 2024-2033;map.csv.",
+        "Archive 2024-2033;Appendix.",
+        "Appendix;2024-2033.",
+        "Archive 2024\n\u2013 2033.",
+        "Archive 2024\u20132033.",
+        "Archive 2024\uff0d2033.",
+        "Archive 2024 / 2033.",
+        "Archive plan_2024-2033.csv.",
+        "Archive plan_2024_2033.csv.",
+    ):
+        printed_page = f"{printed} Plan 2024 -2033."
+        assert not accepted(f"{printed.replace(';', '; ')} Plan 2024.", printed_page), printed
+        assert not accepted(f"{printed} Plan 2024-2033.", printed_page), printed
+    fullwidth = "Archive 2024\uff0d2033. Plan 2024 -2033."
+    assert not accepted("Archive 2024-2033. Plan 2024.", fullwidth)
+    longer = "Plan 2024 -2033. Record 2024-20330."
+    assert accepted("Plan 2024-2033. Record 2024-20330.", longer)
+    # A continued table's header rows may never reach its section, so a pair kept only there
+    # keeps no range, even when no table precedes the page.
+    table = "| Plan 2024-2033 | Code |\n| --- | --- |\n| Plan 2024 | 7 |"
+    continued = page(block("table", table, continues=True))
+    earlier = page(block("table", "| Item | Code |\n| --- | --- |\n| Plan 2023 | 6 |"))
+    native_table = "Plan 2024 -2033 Code\nPlan 2024 7"
+    assert "2024-2033" not in assemble_sections([(1, earlier), (2, continued)])[0].markdown
+    assert not accepted(continued, native_table)
+    assert accepted(page(block("table", table)), native_table)
+    # Without a proven range the hyphen may be a sign.
+    assert not accepted("Read the Plan 2024-2033 for detail. Budget 1997.", native, ())
 
 
 # Binding.

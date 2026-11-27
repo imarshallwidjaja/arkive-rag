@@ -32,7 +32,7 @@ from collections import Counter, deque
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import FIRST_EXCEPTION, Future, ThreadPoolExecutor, wait
 from contextlib import contextmanager, suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import cache, partial
 from itertools import accumulate, groupby, pairwise
 from pathlib import Path
@@ -181,6 +181,12 @@ _SIGN = r"(?:(?<![\w-])-)?"
 _FORMATTED_NUMBER = re.compile(rf"{_SIGN}\b\d+(?:[.,]\d+)+\b")
 _LONG_INTEGER = re.compile(rf"{_SIGN}\b\d{{3,}}\b")
 _THOUSANDS_COMMA = re.compile(r"(?<=\d),(?=\d{3}(?!\d))")
+# A number ends where neither a word character nor punctuation joined to one follows, so
+# `2033.` or `2033)` ends it while `2033.5`, `2033/12` and `2033.csv` do not.
+_NUMBER_END = r"(?!\w|[^\s\w]\w)"
+# Two four-digit numbers after a word, as pdfium reads a range drawn as three text objects
+# when it generates a space before the hyphen (`_typographic_ranges`).
+_GENERATED_RANGE = re.compile(rf"(?<=[^\W\d_] )([0-9]{{4}}) -([0-9]{{4}}){_NUMBER_END}")
 # A bare number is a page number only on a page's first or last line; a labelled
 # one ("Page 3", "3 of 12") is a page number on any edge line.
 _BARE_PAGE_NUMBER = re.compile(r"\s*\d{1,4}\s*")
@@ -831,13 +837,19 @@ def _normalize_numbers(text: str) -> str:
     return _THOUSANDS_COMMA.sub("", text.replace("\u2212", "-"))
 
 
+def _long_integers(text: str) -> list[str]:
+    """Every signed long integer of number-normalized text that is no part of a formatted
+    number, in order."""
+    return _LONG_INTEGER.findall(_FORMATTED_NUMBER.sub(" ", text))
+
+
 def _number_anchors(text: str) -> set[str]:
     """Signed formatted numbers, long integers, percentages (`60%`) and short integers with a
     unit (`10mm`, `5kg/m3`) in number-normalized text. A percentage or unit anchor is written
     without any space, casefolded and with superscript digits inline, so `10 MM` and `10mm`,
     `10 µm` and `10 μm`, `10 m²` and `10 m2`, or `55 dB (A)` and `55 dB(A)` are the same
     anchor."""
-    integers = _LONG_INTEGER.findall(_FORMATTED_NUMBER.sub(" ", text))
+    integers = _long_integers(text)
     percents = {"".join(match.split()) for match in _PERCENT.findall(text)}
     units = {
         "".join(match[0].split()).casefold()
@@ -910,12 +922,17 @@ def _filename_occurrences(text: str) -> list[_FilenameOccurrence]:
     return occurrences
 
 
-def _numbers_outside(text: str, occurrences: Sequence[_FilenameOccurrence]) -> set[str]:
-    """Number anchors of `text` with every filename occurrence blanked out."""
+def _outside_filenames(text: str, occurrences: Sequence[_FilenameOccurrence]) -> str:
+    """`text` with every filename occurrence blanked out."""
     outside = list(text)
     for occurrence in occurrences:
         outside[occurrence.start : occurrence.end] = " " * (occurrence.end - occurrence.start)
-    return _number_anchors(_normalize_numbers("".join(outside)))
+    return "".join(outside)
+
+
+def _numbers_outside(text: str, occurrences: Sequence[_FilenameOccurrence]) -> set[str]:
+    """Number anchors of `text` with every filename occurrence blanked out."""
+    return _number_anchors(_normalize_numbers(_outside_filenames(text, occurrences)))
 
 
 def fidelity_anchors(body_text: str) -> tuple[tuple[FilenameAnchor, ...], set[str]]:
@@ -991,6 +1008,11 @@ def _unmatched_filenames(
     return unmatched
 
 
+def _emitted_text(parts: Sequence[Part]) -> str:
+    """The text of `parts` as sections contain it, without Markdown escapes."""
+    return "\n".join(part.markdown for part in parts).replace("\\", "")
+
+
 def missing_anchors(
     page_number: int,
     extraction: PageExtraction,
@@ -1007,8 +1029,7 @@ def missing_anchors(
     Numbers are also read with filenames left in place, so a number that native text split
     from a line-wrapped filename still matches the rejoined filename.
     """
-    emitted = "\n".join(part.markdown for part in page_parts(page_number, extraction))
-    emitted = emitted.replace("\\", "")
+    emitted = _emitted_text(page_parts(page_number, extraction))
     occurrences = _filename_occurrences(emitted)
     emitted_numbers = _numbers_outside(emitted, occurrences)
     emitted_numbers |= _number_anchors(_normalize_numbers(emitted))
@@ -1032,6 +1053,17 @@ def _fidelity_ok(
 
 
 @dataclass(frozen=True)
+class _StructureOwner:
+    """The one structure element that holds a marked-content ID, its parent element (None
+    for a top-level element) and its type, each element named by its address while the page's
+    structure tree is loaded."""
+
+    element: int
+    parent: int | None
+    kind: str
+
+
+@dataclass(frozen=True)
 class _MarkedPage:
     """A page's native text exactly as `render_pdf` reads it, and for each character the
     typed `/Artifact` marked-content instance that holds it (numbered in order of first
@@ -1040,13 +1072,19 @@ class _MarkedPage:
     `spans` holds each character's glyph box (left, bottom, right, top) in points from the
     lower left corner of the page's visible box, or None for a generated character and for
     every character that is not upright on an unrotated page. `width` and `height` are the
-    visible box's size in points."""
+    visible box's size in points. `objects` names the text object that draws each character,
+    or None for a character pdfium generates, and `owners` maps each text object whose
+    marked-content ID exactly one element of the page's structure tree holds to that element.
+    Both are empty unless the text holds a range candidate (`_GENERATED_RANGE`), the page has
+    a structure tree and it draws no form (`_draws_form`)."""
 
     text: str
     scopes: tuple[int | None, ...]
     spans: tuple[tuple[float, float, float, float] | None, ...]
     width: float
     height: float
+    objects: tuple[int | None, ...]
+    owners: Mapping[int, _StructureOwner]
 
     def lines(self) -> list[tuple[str, int | None]]:
         """Each line of the text, unchanged, with the instance that holds all of it: every
@@ -1084,6 +1122,64 @@ def _artifact_scope(textobj: Any) -> int | None:
     return None
 
 
+def _structure_owners(page: pdfium.PdfPage) -> dict[int, _StructureOwner | None]:
+    """For each marked-content ID the page's structure tree holds for this page, the element
+    that holds it, or None when more than one element, or one element twice, holds it. pdfium
+    cannot tell an ID in the page's content from one in a form's stream (`/Stm`), which is
+    why a page that draws a form proves no range (`_draws_form`). A page without a
+    structure tree, or whose tree reaches one element twice, has none. The caller holds
+    `_PDFIUM_LOCK`."""
+    tree = pdfium_c.FPDF_StructTree_GetForPage(page.raw)
+    if not tree:
+        return {}
+    owners: dict[int, _StructureOwner | None] = {}
+    seen: set[int] = set()
+    try:
+        stack = [
+            pdfium_c.FPDF_StructTree_GetChildAtIndex(tree, k)
+            for k in range(pdfium_c.FPDF_StructTree_CountChildren(tree))
+        ]
+        while stack:
+            element = stack.pop()
+            address = ctypes.cast(element, ctypes.c_void_p).value
+            if address is None:
+                continue
+            if address in seen:
+                return {}
+            seen.add(address)
+            size = pdfium_c.FPDF_StructElement_GetType(element, None, 0)
+            name = ctypes.create_string_buffer(size)
+            pdfium_c.FPDF_StructElement_GetType(element, name, size)
+            owner = _StructureOwner(
+                element=address,
+                parent=ctypes.cast(
+                    pdfium_c.FPDF_StructElement_GetParent(element), ctypes.c_void_p
+                ).value,
+                kind=name.raw.decode("utf-16-le").rstrip("\x00"),
+            )
+            # GetChildMarkedContentID answers only for a kid whose `/Pg` (its own or its
+            # element's) is this page; GetMarkedContentIdAtIndex reads `/K` for any page.
+            for k in range(pdfium_c.FPDF_StructElement_CountChildren(element)):
+                mcid = pdfium_c.FPDF_StructElement_GetChildMarkedContentID(element, k)
+                if mcid >= 0:
+                    owners[mcid] = None if mcid in owners else owner
+                stack.append(pdfium_c.FPDF_StructElement_GetChildAtIndex(element, k))
+    finally:
+        pdfium_c.FPDF_StructTree_Close(tree)
+    return owners
+
+
+def _draws_form(page: pdfium.PdfPage) -> bool:
+    """Whether the page's content stream draws a form XObject. A form's text has the form's
+    marked-content IDs, which the structure tree does not tell apart from the page's
+    (`_structure_owners`). The caller holds `_PDFIUM_LOCK`."""
+    return any(
+        pdfium_c.FPDFPageObj_GetType(pdfium_c.FPDFPage_GetObject(page.raw, k))
+        == pdfium_c.FPDF_PAGEOBJ_FORM
+        for k in range(pdfium_c.FPDFPage_CountObjects(page.raw))
+    )
+
+
 def _marked_page(document: pdfium.PdfDocument, index: int) -> _MarkedPage | None:
     """The page's marked text, or None when its bounded text does not map onto pdfium's
     character index. Each character of the bounded text must equal the indexed one; only a
@@ -1098,9 +1194,16 @@ def _marked_page(document: pdfium.PdfDocument, index: int) -> _MarkedPage | None
         textpage = page.get_textpage()
         try:
             text = textpage.get_text_bounded()
+            # Text objects and their structure owners are read only for a page whose text holds
+            # a range candidate, that has a structure tree and that draws no form, so every
+            # text object belongs to the page's own content stream.
+            structure = _structure_owners(page) if _GENERATED_RANGE.search(text) else {}
+            traced = bool(structure) and not _draws_form(page)
             addresses: dict[int, int] = {}
             scopes: list[int | None] = []
             spans: list[tuple[float, float, float, float] | None] = []
+            objects: list[int | None] = []
+            owners: dict[int, _StructureOwner | None] = {}
             box = [ctypes.c_double() for _ in range(4)]
             for i in range(textpage.count_chars()):
                 indexed = chr(pdfium_c.FPDFText_GetUnicode(textpage.raw, i))
@@ -1112,6 +1215,12 @@ def _marked_page(document: pdfium.PdfDocument, index: int) -> _MarkedPage | None
                     continue
                 address = _artifact_scope(textobj) if textobj else None
                 scopes.append(None if address is None else addresses.setdefault(address, i))
+                if traced:
+                    drawn = ctypes.cast(textobj, ctypes.c_void_p).value if textobj else None
+                    objects.append(drawn)
+                    if drawn is not None and drawn not in owners:
+                        mcid = pdfium_c.FPDFPageObj_GetMarkedContentID(textobj)
+                        owners[drawn] = structure.get(mcid)
                 # GetCharAngle answers -1 on failure, which is not upright.
                 angle = pdfium_c.FPDFText_GetCharAngle(textpage.raw, i) if textobj else -1.0
                 placed = (
@@ -1138,6 +1247,8 @@ def _marked_page(document: pdfium.PdfDocument, index: int) -> _MarkedPage | None
         tuple(spans[i] for i in kept),
         edge - side,
         top - foot,
+        tuple(objects[i] for i in kept) if objects else (),
+        {drawn: owner for drawn, owner in owners.items() if owner is not None},
     )
 
 
@@ -1217,8 +1328,79 @@ def _folio_lines(folios: Sequence[_Folio | None]) -> list[int | None]:
     return lines
 
 
-def running_pagination_numbers(pdf_bytes: bytes, page_texts: Sequence[str]) -> list[frozenset[str]]:
-    """For each page of a PDF whose native texts are `page_texts`, the number anchors it holds
+@dataclass(frozen=True)
+class TypographicRange:
+    """Two ascending four-digit numbers the source PDF draws as one range, `left-right`, and
+    the index of its hyphen in the page's native text."""
+
+    left: str
+    right: str
+    hyphen: int
+
+
+def _typographic_ranges(page: _MarkedPage) -> tuple[TypographicRange, ...]:
+    """Each range of `page` whose native text reads `A -B` only because pdfium generated the
+    space: four ASCII digits that end a text object after a letter and a space of the same
+    object, a space no text object draws, a hyphen that is the only character of its text
+    object, and four ASCII digits that start the next text object and end a number. A < B,
+    and the structure tree holds all three objects together: one element holds the
+    marked-content IDs of all three, or three `Span` elements of one parent each hold one.
+    No part of it may be part of a data filename. Anything else, such as an untagged page,
+    two table cells or text drawn by a form, proves no range."""
+    if not page.owners:
+        return ()
+    sizes = Counter(page.objects)
+    named = _filename_occurrences(page.text)
+    ranges: list[TypographicRange] = []
+    for match in _GENERATED_RANGE.finditer(page.text):
+        start, space = match.start(1), match.end(1)
+        hyphen, right = space + 1, space + 2
+        if any(o.start < right + 4 and start - 2 < o.end for o in named):
+            continue
+        left_object, hyphen_object = page.objects[start - 2], page.objects[hyphen]
+        right_object = page.objects[right]
+        if (
+            left_object is None
+            or hyphen_object is None
+            or right_object is None
+            or page.objects[space] is not None
+            or set(page.objects[start - 2 : space]) != {left_object}
+            or sizes[hyphen_object] != 1
+            or set(page.objects[right : right + 4]) != {right_object}
+            or page.objects.index(right_object) != right
+            or int(match[1]) >= int(match[2])
+        ):
+            continue
+        owners = [page.owners.get(o) for o in (left_object, hyphen_object, right_object)]
+        held = [o for o in owners if o is not None]
+        elements = {o.element for o in held}
+        parents = {o.parent for o in held}
+        if len(held) == 3 and (
+            len(elements) == 1
+            or (
+                len(elements) == 3
+                and {o.kind for o in held} == {"Span"}
+                and len(parents) == 1
+                and None not in parents
+            )
+        ):
+            ranges.append(TypographicRange(match[1], match[2], hyphen))
+    return tuple(ranges)
+
+
+@dataclass(frozen=True)
+class NativePageEvidence:
+    """What a page of the source PDF proves about its native text: the number anchors it holds
+    only in the PDF's running pagination, and the typographic ranges its native text reads as
+    a number followed by a signed one."""
+
+    pagination: frozenset[str]
+    ranges: tuple[TypographicRange, ...]
+
+
+def native_page_evidence(pdf_bytes: bytes, page_texts: Sequence[str]) -> list[NativePageEvidence]:
+    """For each page of a PDF whose native texts are `page_texts`, its typographic ranges
+    (`_typographic_ranges`) and the number anchors it holds
     only inside the PDF's own running pagination: typed `/Artifact` marked-content instances
     that each hold a whole line that is a page count (`_PAGE_COUNT_LINE`, or one wrapped before
     its total onto a line of the same instance that holds the total alone) whose number
@@ -1230,13 +1412,14 @@ def running_pagination_numbers(pdf_bytes: bytes, page_texts: Sequence[str]) -> l
     mixes them with body text, or with another instance, stays. An unmarked folio that both
     neighbouring pages corroborate (`_folio_lines`) is running pagination too, on the same
     terms. A page whose text differs from `page_texts` or cannot be mapped to its marks
-    (`_marked_page`) has none, and corroborates no neighbour.
+    (`_marked_page`) has neither ranges nor pagination, and corroborates no neighbour.
     """
     with _PDFIUM_LOCK:
         document = _open_pdf(pdf_bytes)
     page_lines: list[list[tuple[str, int | None]]] = []
     page_counts: list[dict[int, set[tuple[int, int]]]] = []
     folios: list[_Folio | None] = []
+    page_ranges: list[tuple[TypographicRange, ...]] = []
     with _closing_pdf(document):
         for index, native_text in enumerate(page_texts):
             with _PDFIUM_LOCK:
@@ -1244,11 +1427,11 @@ def running_pagination_numbers(pdf_bytes: bytes, page_texts: Sequence[str]) -> l
                     marked = _marked_page(document, index)
                 except _PDFIUM_FAILURES as exc:
                     raise ConversionError(f"cannot read page {index + 1}'s marks: {exc}") from exc
-            lines, folio = _page_pagination_evidence(
-                marked if marked is not None and marked.text == native_text else None
-            )
+            mapped = marked if marked is not None and marked.text == native_text else None
+            lines, folio = _page_pagination_evidence(mapped)
+            page_ranges.append(() if mapped is None else _typographic_ranges(mapped))
             # The page's per-character arrays go before the next page is read.
-            del marked
+            del marked, mapped
             counts: dict[int, set[tuple[int, int]]] = {}
             for (line, owner), (after, after_owner) in pairwise([*lines, ("", None)]):
                 match = _PAGE_COUNT_LINE.fullmatch(line.strip())
@@ -1261,9 +1444,9 @@ def running_pagination_numbers(pdf_bytes: bytes, page_texts: Sequence[str]) -> l
             folios.append(folio)
     pages_per_count = Counter(c for counts in page_counts for c in set().union(*counts.values()))
     running = {c for c, n in pages_per_count.items() if n >= RUNNING_COUNT_PAGES}
-    numbers: list[frozenset[str]] = []
-    for lines, counts, folio_line in zip(
-        page_lines, page_counts, _folio_lines(folios), strict=True
+    evidence: list[NativePageEvidence] = []
+    for lines, counts, folio_line, ranges in zip(
+        page_lines, page_counts, _folio_lines(folios), page_ranges, strict=True
     ):
         proven = {scope for scope, keys in counts.items() if keys & running}
         held = [owner in proven or k == folio_line for k, (_, owner) in enumerate(lines)]
@@ -1272,8 +1455,64 @@ def running_pagination_numbers(pdf_bytes: bytes, page_texts: Sequence[str]) -> l
         pagination = (
             fidelity_anchors(inside)[1] - fidelity_anchors(outside)[1] if any(held) else set()
         )
-        numbers.append(frozenset(pagination))
-    return numbers
+        evidence.append(NativePageEvidence(frozenset(pagination), ranges))
+    return evidence
+
+
+def _kept_ranges(
+    missing: Sequence[str],
+    native_text: str,
+    emitted: str,
+    ranges: Sequence[TypographicRange],
+) -> set[str]:
+    """The missing anchors `-B` that stand in `native_text` only as the right ends of proven
+    typographic ranges `A -B` (`_typographic_ranges`), each kept in `emitted`.
+
+    Every `-B` of the native text, read as `fidelity_anchors` reads it, must be the signed
+    number at the hyphen of one proven range, so another `-B` anywhere on the page, such as a
+    negative value or a minus sign, leaves `-B` missing. Every `A` and `B` the native text
+    holds as whole numbers joined by one punctuation mark or symbol, across any whitespace
+    and inside filenames too, must be a proven range, so a page that also prints the pair
+    keeps none, even when the transcript is faithful or the mark is no dash. For each `A`,
+    `emitted` must hold `A-B` with an ASCII hyphen, overlapping no filename and no part of a
+    longer number, once for each proven range."""
+    native = _outside_filenames(native_text, _filename_occurrences(native_text))
+    signed = Counter(_long_integers(_normalize_numbers(native)))
+    emitted_names = _filename_occurrences(emitted)
+
+    def printed(left: str, right: str) -> set[int]:
+        """The joining mark of every `left`, one punctuation mark or symbol and `right` in
+        `native_text` as whole numbers, across any whitespace and inside filenames too."""
+        pattern = rf"(?<!\d){left}\s*([^\w\s]|_)\s*{right}(?!\d)"
+        return {m.start(1) for m in re.finditer(pattern, native_text)}
+
+    def kept_pairs(left: str, right: str) -> int:
+        """`left-right` in `emitted`, not led by a sign or by punctuation joined to a word,
+        ending the number (`_NUMBER_END`), and overlapping no filename."""
+        starts = r"(?<![\w+\-\u2212])(?<!\w[^\s\w])"
+        return sum(
+            all(m.end() <= o.start or o.end <= m.start() for o in emitted_names)
+            for m in re.finditer(rf"{starts}{left}-{right}{_NUMBER_END}", emitted)
+        )
+
+    kept: set[str] = set()
+    for token in missing:
+        sites = [r for r in ranges if f"-{r.right}" == token]
+        if not sites or signed[token] != len(sites):
+            continue
+        unsigned = list(native)
+        for site in sites:
+            unsigned[site.hyphen] = " "
+        if token in _long_integers(_normalize_numbers("".join(unsigned))):
+            continue
+        right = token.removeprefix("-")
+        if all(
+            printed(left, right) == {site.hyphen for site in sites if site.left == left}
+            and kept_pairs(left, right) >= count
+            for left, count in Counter(site.left for site in sites).items()
+        ):
+            kept.add(token)
+    return kept
 
 
 @dataclass(frozen=True)
@@ -1305,12 +1544,14 @@ def transcribe_with_fidelity(
     body_text: str,
     webp_bytes: bytes,
     prev_context: str | None,
-    running_pagination: Callable[[], frozenset[str]] | None,
+    native_evidence: Callable[[], NativePageEvidence] | None,
 ) -> PageExtraction:
     """Transcribe a page through `FIDELITY_ATTEMPTS`. When the last attempt fails, it is
-    checked once more without the anchors `running_pagination` proves to stand only in the
-    source PDF's running pagination (`running_pagination_numbers`), read only then; a source
-    that is not a PDF has none. Every request is the same either way."""
+    checked once more against the source PDF's evidence for the page (`native_page_evidence`),
+    read only then; a source that is not a PDF has none. The anchors that stand only in the
+    PDF's running pagination leave the page's anchors, and a signed anchor that is the right
+    end of a typographic range the transcript keeps (`_kept_ranges`) counts as transcribed.
+    Every request is the same either way."""
     filenames, numbers = fidelity_anchors(body_text)
     total = len(filenames) + len(numbers)
     missing: list[str] = []
@@ -1329,16 +1570,17 @@ def transcribe_with_fidelity(
         if _fidelity_ok(missing, filenames, total, threshold):
             return extraction
     # A lost filename fails the page whatever else is exempt, so the marks are not read.
-    if (
-        running_pagination is not None
-        and numbers
-        and not _lost_filename(missing, filenames)
-        and (pagination := running_pagination() & numbers)
-    ):
+    if native_evidence is not None and numbers and not _lost_filename(missing, filenames):
+        evidence = native_evidence()
+        pagination = evidence.pagination & numbers
+        kept: set[str] = set()
+        if evidence.ranges:
+            surviving = _emitted_text(_surviving_parts(page_number, extraction))
+            kept = _kept_ranges(missing, native_text, surviving, evidence.ranges)
         last = FIDELITY_ATTEMPTS[-1]
         body_total = total - len(pagination)
         threshold = last.threshold if body_total >= 3 else last.few_anchor_threshold
-        body_missing = [token for token in missing if token not in pagination]
+        body_missing = [token for token in missing if token not in pagination | kept]
         if _fidelity_ok(body_missing, filenames, body_total, threshold):
             return extraction
     raise TranscriptionFidelityError(
@@ -1451,8 +1693,7 @@ def _extend_table(
     the page break and merged back spans both pages; every appended row spans `page`."""
     assert table.row_spans is not None, "only a table part is extended"
     rows, cont_rows = _table_rows(table.markdown), _table_rows(continuation)
-    if len(cont_rows) >= 2 and is_separator_row(cont_rows[1]):
-        cont_rows = cont_rows[2:]
+    cont_rows = cont_rows[_header_count(cont_rows) :]
     spans = table.row_spans
     last = rows[-1] if rows else None
     if (
@@ -1504,6 +1745,22 @@ def page_parts(page: int, extraction: PageExtraction) -> list[Part]:
     """Every part a page contributes, in the exact form sections will contain."""
     parts = [part for block in extraction.blocks for part in _block_parts(block, page)]
     return parts + [_visual_part(page, v.label, v.transcript) for v in extraction.visuals]
+
+
+def _surviving_parts(page: int, extraction: PageExtraction) -> list[Part]:
+    """`page_parts` without the header rows (`_header_count`) of a table that opens the page as
+    a continuation, which `assemble_sections` drops when the section it continues ends in a
+    table. Whether it does depends on the pages before, so they are left out even when no
+    table precedes: a range kept only there earns no credit."""
+    parts = page_parts(page, extraction)
+    first = extraction.blocks[0] if extraction.blocks else None
+    if first is None or not first.continues_from_previous_page:
+        return parts
+    lead = _block_parts(first, page)
+    if lead and lead[0].kind == "table":
+        rows = _table_rows(parts[0].markdown)
+        parts[0] = replace(parts[0], markdown=_render_rows(rows[_header_count(rows) :]))
+    return parts
 
 
 def assemble_sections(
@@ -1991,8 +2248,8 @@ def section_pieces(draft: SectionDraft, prose_kind: ChunkKind) -> tuple[ChunkPie
 
 
 def _page_of_document(
-    by_page: Callable[[], list[frozenset[str]]], index: int
-) -> Callable[[], frozenset[str]]:
+    by_page: Callable[[], list[NativePageEvidence]], index: int
+) -> Callable[[], NativePageEvidence]:
     return lambda: by_page()[index]
 
 
@@ -2003,13 +2260,13 @@ def _transcribe_pages(
     pdf: bytes | None,
 ) -> list[tuple[int, PageExtraction]]:
     """Transcribe each rendered page; `pdf` is the source's own bytes when it is a PDF, read
-    for its running pagination (once, for every page) only when a page fails fidelity."""
+    for its native page evidence (once, for every page) only when a page fails fidelity."""
     texts = [text for text, _ in rendered]
     furniture = find_furniture(texts)
-    pagination = None
+    evidence = None
     if pdf is not None:
-        by_page = partial(running_pagination_numbers, page_texts=texts)
-        pagination = cache(partial(_named, source, by_page, pdf))
+        by_page = partial(native_page_evidence, page_texts=texts)
+        evidence = cache(partial(_named, source, by_page, pdf))
     results: list[tuple[int, PageExtraction]] = []
     prev_context: str | None = None
     for index, (native_text, webp) in enumerate(rendered):
@@ -2022,7 +2279,7 @@ def _transcribe_pages(
             body_text=strip_furniture(native_text, furniture, index),
             webp_bytes=webp,
             prev_context=prev_context,
-            running_pagination=None if pagination is None else _page_of_document(pagination, index),
+            native_evidence=None if evidence is None else _page_of_document(evidence, index),
         )
         results.append((number, extraction))
         # Continuation flags use the preceding page's block tail. Changes propagate to the

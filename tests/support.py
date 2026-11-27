@@ -707,6 +707,12 @@ def write_pdf(
         entries = " ".join(f"/{key} ({value})" for key, value in info.items())
         objects.append(f"<< {entries} >>".encode("latin-1"))
         info_ref = b" /Info %d 0 R" % len(objects)
+    path.write_bytes(_pdf_file(objects, info_ref))
+    return path
+
+
+def _pdf_file(objects: Sequence[bytes], trailer: bytes = b"") -> bytes:
+    """A PDF file of `objects`, numbered from 1, the first one its catalog."""
     body = bytearray(b"%PDF-1.4\n")
     offsets = []
     for number, obj in enumerate(objects, start=1):
@@ -717,11 +723,103 @@ def write_pdf(
     body += b"".join(b"%010d 00000 n \n" % offset for offset in offsets)
     body += b"trailer\n<< /Size %d /Root 1 0 R%s >>\nstartxref\n%d\n%%%%EOF\n" % (
         len(objects) + 1,
-        info_ref,
+        trailer,
         xref,
     )
-    path.write_bytes(bytes(body))
-    return path
+    return bytes(body)
+
+
+@dataclass(frozen=True)
+class TaggedRun:
+    """One text object a tagged PDF draws, in marked-content sequence `mcid` when given, with
+    `gap` thousandths of an em of empty space after it, which pdfium reads as a generated
+    space; on a new line when `breaks`."""
+
+    text: str
+    mcid: int | None = None
+    gap: int = 0
+    breaks: bool = False
+
+
+@dataclass(frozen=True)
+class StructureElement:
+    """A structure element of type `kind` whose kids are marked-content IDs and elements."""
+
+    kind: str
+    kids: tuple[int | StructureElement, ...]
+
+
+def write_tagged_pdf(
+    path: Path,
+    runs: Sequence[TaggedRun],
+    structure: Sequence[StructureElement] = (),
+    *,
+    form: Sequence[TaggedRun] = (),
+) -> bytes:
+    """Write a one-page Helvetica PDF drawing `runs`, with a structure tree of the `structure`
+    elements when given, and return its bytes. When `form` is given the page then draws those
+    runs through a form XObject, whose marked-content IDs are its own."""
+
+    def text_stream(drawn_runs: Sequence[TaggedRun]) -> bytes:
+        shown = []
+        for run in drawn_runs:
+            text = run.text.replace("\\", r"\\").replace("(", r"\(").replace(")", r"\)")
+            drawn = f"[({text}) {-run.gap}] TJ" if run.gap else f"({text}) Tj"
+            drawn = f"T* {drawn}" if run.breaks else drawn
+            marked = f"/Span << /MCID {run.mcid} >> BDC {drawn} EMC"
+            shown.append(drawn if run.mcid is None else marked)
+        return f"BT /F1 11 Tf 14 TL 60 780 Td {' '.join(shown)} ET".encode("latin-1")
+
+    stream = text_stream(runs)
+    catalog = b"<< /Type /Catalog /Pages 2 0 R >>"
+    page = b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 5 0 R"
+    objects = [catalog, b"<< /Type /Pages /Kids [4 0 R] /Count 1 >>"]
+    objects.append(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+    objects += [page + b" /Resources << /Font << /F1 3 0 R >> >> >>", b""]
+    objects[4] = b"<< /Length %d >>\nstream\n%s\nendstream" % (len(stream), stream)
+    if structure:
+        # Object 6 is the structure tree root, 7 its parent tree; elements follow.
+        objects[0] = (
+            b"<< /Type /Catalog /Pages 2 0 R /StructTreeRoot 6 0 R /MarkInfo << /Marked true >> >>"
+        )
+        objects[3] = objects[3].replace(b" /Resources", b" /StructParents 0 /Resources")
+        objects += [b"", b""]
+        owners: dict[int, int] = {}
+
+        def add(element: StructureElement, parent: int) -> int:
+            number = len(objects) + 1
+            objects.append(b"")
+            kids = []
+            for kid in element.kids:
+                if isinstance(kid, int):
+                    owners[kid] = number
+                    kids.append(str(kid))
+                else:
+                    kids.append(f"{add(kid, number)} 0 R")
+            objects[number - 1] = (
+                f"<< /Type /StructElem /S /{element.kind} /P {parent} 0 R /Pg 4 0 R"
+                f" /K [{' '.join(kids)}] >>"
+            ).encode()
+            return number
+
+        top = [add(element, 6) for element in structure]
+        refs = " ".join(f"{owners[mcid]} 0 R" for mcid in range(max(owners) + 1))
+        objects[5] = f"<< /Type /StructTreeRoot /K [{' '.join(f'{n} 0 R' for n in top)}]".encode()
+        objects[5] += b" /ParentTree 7 0 R >>"
+        objects[6] = f"<< /Nums [0 [{refs}]] >>".encode()
+    if form:
+        inner = text_stream(form)
+        xobject = b"<< /Type /XObject /Subtype /Form /BBox [0 0 595 842] /Length %d"
+        xobject += b" /Resources << /Font << /F1 3 0 R >> >> >>\nstream\n%s\nendstream"
+        objects.append(xobject % (len(inner), inner))
+        objects[3] = objects[3].replace(
+            b"/Font", b"/XObject << /Fm1 %d 0 R >> /Font" % len(objects)
+        )
+        page_stream = stream + b"\n/Fm1 Do"
+        objects[4] = b"<< /Length %d >>\nstream\n%s\nendstream" % (len(page_stream), page_stream)
+    data = _pdf_file(objects)
+    path.write_bytes(data)
+    return data
 
 
 def write_docx(
