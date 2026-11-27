@@ -219,7 +219,9 @@ moved. Each PDF, Word and PowerPoint file follows one path:
    that stand only in the PDF's running pagination, either marked as such by
    the PDF or an unmarked folio that its neighbouring pages corroborate, are
    taken out of the page's anchors, and a signed four-digit anchor that is the
-   right end of a typographic range the transcript keeps counts as transcribed
+   right end of a typographic range the transcript keeps, or a three-digit
+   anchor that the PDF draws as a four-digit number split before its last
+   digit and whose phrase the transcript keeps, counts as transcribed
    (`native_page_evidence`, described after the pagination rules). pdfium
    reads the marks and glyph positions from the source bytes once per
    document, page by page, and only when a page reaches this point with a
@@ -263,7 +265,8 @@ moved. Each PDF, Word and PowerPoint file follows one path:
 
    A page whose pdfium text does not map exactly onto its character index
    (only a generated whitespace character may be missing), or does not equal
-   the rendered native text, has no exempt numbers. Filenames are never
+   the rendered native text, has no exempt numbers and corroborates no
+   neighbouring folio. Filenames are never
    exempt. Other unmarked text is never exempt, however often it repeats, so a
    deeper plain-text running block keeps its values as anchors.
 
@@ -315,6 +318,48 @@ moved. Each PDF, Word and PowerPoint file follows one path:
    hyphen object after a pdfium-generated space and before a larger number, nor
    an ID in a form's stream that a structure element on a page drawing no form
    claims as if it were the page's.
+
+   pdfium also inserts a space where a PDF draws the last digit of a
+   four-digit number as a separate text object after a gap, so native text
+   reads `Title ABC D` and holds the anchor `ABC` that a faithful transcript
+   of `Title ABCD` never contains. The same check proves such a split number
+   (`_split_number`), on a mapped page only, and reads text objects only for
+   a page whose text holds a candidate: a whole unsigned three-digit number,
+   one space and one digit that ends the number (`_SPLIT_NUMBER`). The page
+   must hold exactly one candidate, outside every data filename (a fragment
+   wrapped onto the next line included); no text object may draw its space.
+   A page that draws any form XObject proves no split number: pdfium reads a
+   form's text with the form's own matrix but its origins in page space, so
+   the baseline check cannot be trusted there, and the check fails closed
+   rather than reading the form's transform.
+   Its four digits must be drawn upright in one style (`_TextStyle`): the same
+   font resource of the page (two resources that name the same font differ),
+   font size and text matrix. Their origins must lie on one baseline, within
+   a twentieth of the font's drawn height. A text object whose font, size or
+   matrix pdfium cannot read, or reads as no finite positive size, has an
+   unread style that is neither a generated character nor a match, and proves
+   nothing about its neighbours. The phrase is the run
+   of characters drawn in that style around the digits, continuing across
+   whitespace pdfium generates (line breaks included), with its whitespace
+   collapsed and the number rejoined; it must hold a letter, and a phrase that
+   reaches a character of unread style proves nothing. Another page's native
+   text must hold that phrase as whole words, any run of whitespace for each
+   space, ending its number and overlapping no data filename; that page needs
+   no marks and need not be mapped. The source page must hold the three-digit
+   number nowhere else and the joined number nowhere at all, as anchors are
+   read. The missing three-digit anchor then counts as transcribed (it stays
+   in the page's anchor total) only when one heading, paragraph or callout of
+   the retry's surviving parts holds the whole phrase in the same way, read as
+   its emitted text without Markdown escapes. A phrase that two parts share, a
+   table, a visual, a changed digit, a shorter title, emphasis that splits the
+   phrase or a phrase that runs into a filename earns no credit. A typed space,
+   a digit in another style, a raised first or last digit, two candidates on a
+   page or a phrase no other page prints proves nothing. This credit applies
+   only after the high-effort retry fails; before it, the ordinary check reads
+   anchors as a set of values, so another `ABC` the transcript keeps elsewhere
+   on the page already satisfies the anchor. The rule cannot tell a split
+   number from two values that one styled phrase draws apart and another page
+   prints joined.
 4. **Stitch sections.** `assemble_sections` keeps a heading stack (levels 1-4;
    a heading with level 0 counts as level 2) and starts a section at every
    heading; text before the first heading is `Overview`. A table block keeps

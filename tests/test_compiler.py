@@ -10,6 +10,7 @@ import time
 import zipfile
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +34,7 @@ from arkive_rag.compiler import (
     Part,
     SectionDraft,
     SourceFile,
+    SplitNumber,
     TypographicRange,
     assemble_sections,
     bind_document,
@@ -108,6 +110,7 @@ from tests.support import (
     PlacedLine,
     ScriptedOpenAI,
     StructureElement,
+    StyledRun,
     TaggedRun,
     sec,
     write_docx,
@@ -1004,7 +1007,9 @@ def test_a_kept_typographic_range_satisfies_only_its_own_signed_anchor() -> None
         extraction = (
             page(block("paragraph", transcript)) if isinstance(transcript, str) else transcript
         )
-        evidence = NativePageEvidence(frozenset(), drawn(native_text) if ranges is None else ranges)
+        evidence = NativePageEvidence(
+            frozenset(), drawn(native_text) if ranges is None else ranges, None
+        )
         try:
             transcribe_with_fidelity(
                 FakeGateway(page_script=[extraction, extraction]),
@@ -1080,6 +1085,221 @@ def test_a_kept_typographic_range_satisfies_only_its_own_signed_anchor() -> None
     assert accepted(page(block("table", table)), native_table)
     # Without a proven range the hyphen may be a sign.
     assert not accepted("Read the Plan 2024-2033 for detail. Budget 1997.", native, ())
+
+
+def split_title(
+    title: str = "Lighting Act 201", digit: StyledRun | None = None, *, gap: int = 250
+) -> list[PdfRun | tuple[PdfRun, ...]]:
+    """A page that draws an italic title over two lines, the last digit of its year a text object
+    of its own after a gap pdfium reads as a generated space:
+    `Rules under the Harbour\\nLighting Act 201 9 (HL Act).`"""
+    last = StyledRun("9", italic=True) if digit is None else digit
+    return [
+        ("Rules under the ", StyledRun("Harbour", italic=True)),
+        (StyledRun(title, italic=True, gap=gap), last, " (HL Act)."),
+    ]
+
+
+TITLE_PAGE: list[PdfRun | tuple[PdfRun, ...]] = [
+    ("The ", StyledRun("Harbour Lighting Act 2019", italic=True), " applies.")
+]
+
+
+def test_a_split_number_keeps_its_rejoined_transcript(tmp_path: Path) -> None:
+    def read(name: str, *pages: list[PdfRun | tuple[PdfRun, ...]]) -> FakeGateway:
+        data = write_pdf(tmp_path / f"{name}.pdf", pages).read_bytes()
+        assert render_pdf(data)[0][0] == "Rules under the Harbour\nLighting Act 201 9 (HL Act)."
+        title = page(block("paragraph", "Rules under the *Harbour Lighting Act 2019* (HL Act)."))
+        applies = page(block("paragraph", "The *Harbour Lighting Act 2019* applies."))
+        gateway = FakeGateway(page_script=[title, title, applies])
+        read_document(SourceFile("rules.pdf", Path("rules.pdf"), "pdf", 0), data, gateway)
+        return gateway
+
+    # Every request is the one the gate sent before: the retry still names the split number.
+    calls = read("witnessed", split_title(), TITLE_PAGE).transcribe_calls
+    assert calls == [("low", ()), ("high", ("201",)), ("low", ())]
+    # Without another page that prints the whole title, `201` may be a value of its own.
+    with pytest.raises(TranscriptionFidelityError, match=r"rules\.pdf page 1.*201"):
+        read("alone", split_title(), ["The Act applies."])
+
+
+def test_a_split_number_needs_one_styled_phrase_that_another_page_prints_whole(
+    tmp_path: Path,
+) -> None:
+    def split(
+        name: str,
+        first: Sequence[PdfRun | tuple[PdfRun, ...]],
+        witness: Sequence[PdfRun | tuple[PdfRun, ...]] = TITLE_PAGE,
+        *,
+        form: bool = False,
+    ) -> tuple[str, str] | None:
+        data = write_pdf(tmp_path / f"{name}.pdf", [first, witness], form=form).read_bytes()
+        texts = [text for text, _ in render_pdf(data)]
+        found = native_page_evidence(data, texts)[0].split
+        return None if found is None else (found.anchor, found.phrase)
+
+    proven = ("201", "Harbour Lighting Act 2019")
+    # The phrase is the run of one style around the digits, across a line break; the other
+    # page may wrap it too.
+    assert split("witnessed", split_title()) == proven
+    assert split("wrapped", split_title(), ["The Harbour Lighting", "Act 2019 applies."]) == proven
+    # A form's text has its own matrix while origins are in page space, so a page that draws
+    # any form, here one that fills a square, proves nothing; its text reads the same.
+    beside_form = write_pdf(tmp_path / "form-alone.pdf", [split_title()], form=True)
+    assert (
+        render_pdf(beside_form.read_bytes())[0][0]
+        == render_pdf(write_pdf(tmp_path / "plain-alone.pdf", [split_title()]).read_bytes())[0][0]
+    )
+    assert split("beside-form", split_title(), form=True) is None
+    # Another page must print that whole phrase with the number rejoined, ending there and
+    # outside every filename.
+    for name, witness in (
+        ("unprinted", ["The Act applies."]),
+        ("changed", ["The Harbour Lighting Act 2018 applies."]),
+        ("shorter", ["The Lighting Act 2019 applies."]),
+        ("longer", ["The Harbour Lighting Act 20190 applies."]),
+        ("decimal", ["The Harbour Lighting Act 2019.5 applies."]),
+        ("unjoined", split_title()),
+        ("in-filename", ["The Harbour Lighting Act 2019-.csv applies."]),
+        ("in-wrapped-filename", ["The Harbour Lighting Act 2019", "_grid.tif"]),
+    ):
+        assert split(name, split_title(), witness) is None, name
+    # A styled run of digits alone is no phrase, whatever another page prints.
+    digits = [("Rules under ", StyledRun("201", italic=True, gap=250), StyledRun("9", italic=True))]
+    assert split("digits", digits, ["Budget 2019."]) is None
+    # The space must be one pdfium generates, and all four digits drawn in the phrase's style,
+    # on one baseline: no typed space; no digit upright, smaller or through another resource of
+    # the same font; no raised first or last digit; no title drawn in the body's own style.
+    raised_first = [
+        split_title()[0],
+        (
+            StyledRun("Lighting Act ", italic=True),
+            StyledRun("2", italic=True, rise=4),
+            StyledRun("01", italic=True, gap=250),
+            StyledRun("9", italic=True),
+            " (HL Act).",
+        ),
+    ]
+    plain: list[PdfRun | tuple[PdfRun, ...]] = [
+        "Rules under the Harbour",
+        (StyledRun("Lighting Act 201", gap=250), "9 (HL Act)."),
+    ]
+    for name, first in (
+        ("typed", split_title("Lighting Act 201 ", gap=0)),
+        ("upright", split_title(digit=StyledRun("9"))),
+        ("smaller", split_title(digit=StyledRun("9", italic=True, size=8))),
+        ("twin-resource", split_title(digit=StyledRun("9", italic=True, twin=True))),
+        ("raised-last", split_title(digit=StyledRun("9", italic=True, rise=4))),
+        ("raised-first", raised_first),
+        ("plain", plain),
+    ):
+        data = write_pdf(tmp_path / f"{name}-alone.pdf", [first]).read_bytes()
+        assert render_pdf(data)[0][0] == "Rules under the Harbour\nLighting Act 201 9 (HL Act).", (
+            name
+        )
+        assert split(name, first) is None, name
+    # A joined number could stand for another occurrence on the page: another `201`, `2019`
+    # or split candidate on the page proves nothing, nor does a digit a filename continues.
+    title = (StyledRun("Lighting Act 201", italic=True, gap=250), StyledRun("9", italic=True))
+    assert split("unnamed", [*split_title()[:1], title, "x.tif"]) == proven
+    for name, first in (
+        ("repeated", [*split_title(), "Budget 201 units."]),
+        ("compact", [*split_title(), "Budget 2019."]),
+        ("candidates", [*split_title(), "Rows 305 2 shown."]),
+        ("filename", [*split_title()[:1], title, "_x.tif"]),
+    ):
+        assert split(name, first) is None, name
+
+
+def test_a_split_number_proves_nothing_beside_a_style_pdfium_cannot_read(tmp_path: Path) -> None:
+    data = write_pdf(tmp_path / "rules.pdf", [split_title(), TITLE_PAGE]).read_bytes()
+    texts = [text for text, _ in render_pdf(data)]
+    document = pdfium.PdfDocument(data)
+    try:
+        with compiler._PDFIUM_LOCK:
+            marked = compiler._marked_page(document, 0)
+    finally:
+        document.close()
+    assert marked is not None
+
+    def split(unread: range) -> SplitNumber | None:
+        styles = list(marked.styles)
+        styles[unread.start : unread.stop] = ["unread"] * len(unread)
+        return compiler._split_number(replace(marked, styles=tuple(styles)), 0, texts)
+
+    assert split(range(0)) == SplitNumber("201", "Harbour Lighting Act 2019")
+    # An unread style is no generated character: neither a digit nor a text object the phrase
+    # reaches may have one, here the italic `Harbour`, without which the phrase would end in
+    # `Lighting Act 2019`, which the other page prints.
+    harbour = marked.text.index("Harbour")
+    for unread in (
+        range(harbour, harbour + 7),
+        range(marked.text.index("9"), marked.text.index("9") + 1),
+    ):
+        assert split(unread) is None, marked.text[unread.start : unread.stop]
+
+
+def test_a_kept_split_number_needs_its_whole_phrase_in_surviving_prose() -> None:
+    native = "Rules under the Harbour\nLighting Act 201 9 (HL Act). Budget 1997."
+    proven = SplitNumber("201", "Harbour Lighting Act 2019")
+
+    def accepted(
+        transcript: str | PageExtraction,
+        split: SplitNumber | None = proven,
+        native_text: str = native,
+    ) -> bool:
+        extraction = (
+            page(block("paragraph", transcript)) if isinstance(transcript, str) else transcript
+        )
+        evidence = NativePageEvidence(frozenset(), (), split)
+        try:
+            transcribe_with_fidelity(
+                FakeGateway(page_script=[extraction, extraction]),
+                rel_path="rules.pdf",
+                page_number=2,
+                native_text=native_text,
+                body_text=native_text,
+                webp_bytes=b"RIFF....WEBP",
+                prev_context=None,
+                native_evidence=lambda: evidence,
+            )
+        except TranscriptionFidelityError:
+            return False
+        return True
+
+    assert accepted("Rules under the *Harbour Lighting Act 2019* (HL Act). Budget 1997.")
+    assert accepted("Rules under the Harbour\nLighting Act 2019 (HL Act). Budget 1997.")
+    heading = block("heading", "## Harbour Lighting Act 2019", level=2)
+    assert accepted(page(heading, block("paragraph", "Budget 1997.")))
+    # A changed or longer number, a shorter title, a title emphasis splits, or a phrase that
+    # runs into a filename keeps nothing.
+    for transcript in (
+        "Rules under the Harbour Lighting Act 2018 (HL Act). Budget 1997.",
+        "Rules under the Harbour Lighting Act 20190 (HL Act). Budget 1997.",
+        "Rules under the Harbour Lighting Act 2019.5 (HL Act). Budget 1997.",
+        "Rules under the Lighting Act 2019 (HL Act). Budget 1997.",
+        "Rules under the *Harbour Lighting Act* 2019 (HL Act). Budget 1997.",
+        "Rules under the Harbour Lighting Act 2019-.csv (HL Act). Budget 1997.",
+        "Rules under the Harbour Lighting Act 2019\n_grid.tif (HL Act). Budget 1997.",
+    ):
+        assert not accepted(transcript), transcript
+    # Only one prose part a section keeps counts: neither a table, a visual nor a phrase that
+    # two paragraphs share.
+    budget = block("paragraph", "Budget 1997.")
+    table = block("table", "| Harbour Lighting Act 2019 | Code |\n| --- | --- |\n| HL | 7 |")
+    seal = VisualTranscript(label="Seal", transcript="Harbour Lighting Act 2019")
+    halves = (
+        block("paragraph", "Rules under the Harbour"),
+        block("paragraph", "Lighting Act 2019."),
+    )
+    assert not accepted(page(budget, table))
+    assert not accepted(page(budget, visuals=(seal,)))
+    assert not accepted(page(*halves, budget))
+    # Without the source's proof nothing is kept, and the proof only stands for its own anchor:
+    # the page's other anchors still count against the same threshold.
+    faithful = "Rules under the Harbour Lighting Act 2019 (HL Act). Budget 1997."
+    assert not accepted(faithful, None)
+    assert not accepted(faithful, native_text=f"{native} Rows 1998 1999.")
 
 
 # Binding.

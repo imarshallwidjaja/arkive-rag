@@ -648,16 +648,39 @@ class PlacedLine:
     turned: bool = False
 
 
+@dataclass(frozen=True)
+class StyledRun:
+    """Text drawn in Helvetica-Oblique when `italic`, through a second font resource of the same
+    font when `twin`, at `size` points, raised `rise` points, with `gap` thousandths of an em of
+    empty space after it, which pdfium reads as a generated space. The text after it is drawn in
+    upright 11-point Helvetica again."""
+
+    text: str
+    italic: bool = False
+    size: float = 11
+    gap: int = 0
+    rise: float = 0
+    twin: bool = False
+
+
+def _pdf_quote(text: str) -> str:
+    return f"({text.replace(chr(92), r'\\').replace('(', r'\(').replace(')', r'\)')})"
+
+
 def _pdf_show(text: str) -> str:
-    return f"({text.replace(chr(92), r'\\').replace('(', r'\(').replace(')', r'\)')}) Tj "
+    return f"{_pdf_quote(text)} Tj "
 
 
-def _pdf_run(entry: str | MarkedLines | PlacedLine, line_end: str) -> str:
-    """One string, placed line or marked sequence; a marked sequence breaks the line between its
-    lines and ends with `line_end`, so in a tuple line its first line continues the line before
-    it."""
+def _pdf_run(entry: str | MarkedLines | PlacedLine | StyledRun, line_end: str) -> str:
+    """One string, placed line, styled run or marked sequence; a marked sequence breaks the line
+    between its lines and ends with `line_end`, so in a tuple line its first line continues the
+    line before it."""
     if isinstance(entry, str):
         return _pdf_show(entry) + line_end
+    if isinstance(entry, StyledRun):
+        font = "F3" if entry.twin else "F2" if entry.italic else "F1"
+        shown = f"[{_pdf_quote(entry.text)} {-entry.gap}] TJ"
+        return f"/{font} {entry.size} Tf {entry.rise} Ts {shown} /F1 11 Tf 0 Ts {line_end}"
     if isinstance(entry, PlacedLine):
         matrix = "0 1 -1 0" if entry.turned else "1 0 0 1"
         return f"{matrix} {entry.x} {entry.y} Tm {_pdf_show(entry.text)}{line_end}"
@@ -665,7 +688,7 @@ def _pdf_run(entry: str | MarkedLines | PlacedLine, line_end: str) -> str:
     return f"{opener} {'T* '.join(map(_pdf_show, entry.lines))}{line_end}EMC "
 
 
-PdfRun = str | MarkedLines | PlacedLine
+PdfRun = str | MarkedLines | PlacedLine | StyledRun
 
 
 def _pdf_lines(entry: PdfRun | tuple[PdfRun, ...]) -> str:
@@ -679,24 +702,49 @@ def write_pdf(
     pages: Sequence[Sequence[PdfRun | tuple[PdfRun, ...]]],
     info: Mapping[str, str] | None = None,
     inherited: str = "",
+    *,
+    form: bool = False,
 ) -> Path:
     """Write a minimal Helvetica PDF with one text line per entry, each `MarkedLines` entry
     drawn as one marked-content sequence, each `PlacedLine` drawn where it says, a tuple entry
     drawn as one line of its runs, and an info dictionary (such as
     `{"CreationDate": "D:20250630164500Z"}`) when `info` is given. `inherited` holds entries
-    of the page tree that every page inherits, such as `/CropBox [0 100 595 842]`."""
+    of the page tree that every page inherits, such as `/CropBox [0 100 595 842]`. When `form`
+    is set, the first page also draws a form XObject that fills a small square and holds no
+    text."""
     objects = [b"<< /Type /Catalog /Pages 2 0 R >>", b""]
     page_ids: list[int] = []
     font_id = 3
     objects.append(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
-    for lines in pages:
+    fonts = b"/F1 %d 0 R" % font_id
+    lines_drawn = [line for lines in pages for line in lines]
+    runs = [run for line in lines_drawn for run in (line if isinstance(line, tuple) else (line,))]
+    # The oblique font's two resources belong only to a PDF that draws a styled run, so every
+    # other PDF is written as before.
+    if any(isinstance(run, StyledRun) for run in runs):
+        for name in (b"F2", b"F3"):
+            objects.append(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Oblique >>")
+            fonts += b" /%s %d 0 R" % (name, len(objects))
+    drawn_forms = b""
+    if form:
+        square = b"0 0 10 10 re f"
+        objects.append(
+            b"<< /Type /XObject /Subtype /Form /BBox [0 0 10 10] /Length %d >>\nstream\n%s\n"
+            b"endstream" % (len(square), square)
+        )
+        drawn_forms = b" /XObject << /Fm1 %d 0 R >>" % len(objects)
+    for number, lines in enumerate(pages):
         text = "".join(map(_pdf_lines, lines))
         stream = f"BT /F1 11 Tf 14 TL 60 780 Td {text}ET".encode("latin-1")
+        resources = b"/Font << %s >>" % fonts
+        if drawn_forms and number == 0:
+            stream += b"\nq 1 0 0 1 500 50 cm /Fm1 Do Q"
+            resources += drawn_forms
         objects.append(b"<< /Length %d >>\nstream\n%s\nendstream" % (len(stream), stream))
         content_id = len(objects)
         objects.append(
             b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents %d 0 R"
-            b" /Resources << /Font << /F1 %d 0 R >> >> >>" % (content_id, font_id)
+            b" /Resources << %s >> >>" % (content_id, resources)
         )
         page_ids.append(len(objects))
     kids = " ".join(f"{pid} 0 R" for pid in page_ids)
