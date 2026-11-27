@@ -809,6 +809,46 @@ def test_running_pagination_needs_a_typed_artifact_count_on_three_pages(tmp_path
     split_total = lambda n: [MarkedLines((*block, f"12/05/2024 {n} of")), MarkedLines(("4",))]  # noqa: E731
     assert numbers("split-total", split_total) == none
 
+    # A count led by words runs only in the form of a dated count alone on three pages: the same
+    # first two lines, issue date, count and other numbers. Two such pages teach nothing.
+    def led_lines(
+        n: int, total: int = 4, date: str = "12/05/2024", lead: str = "", **kw: str
+    ) -> tuple[str, ...]:
+        *lines, last = control_block(n, total, **kw)[:-1]
+        return (*lines, f"{lead or last} {date} {n} of", str(total))
+
+    def led_from(first: int, footer: Callable[[int], Sequence[PdfLine]]) -> Footer:
+        return lambda n: tagged(n) if n < first else footer(n)
+
+    led_footer = led_from(4, lambda n: [MarkedLines(led_lines(n))])
+    assert numbers("led-last", led_footer) == [footer] * 4
+    repeating = [*BODIES[:3], [*BODIES[3], "Reference 52731"]]
+    assert numbers("led-repeating", led_footer, repeating) == [footer] * 3 + [{"0019", "2024"}]
+    assert numbers("led-two", led_from(3, lambda n: [MarkedLines(led_lines(n))])) == none
+    unlike: dict[str, Callable[[int], Sequence[PdfLine]]] = {
+        "offset": lambda n: [MarkedLines(led_lines(n - 1))],
+        "total": lambda n: [MarkedLines(led_lines(n, total=5))],
+        "date": lambda n: [MarkedLines(led_lines(n, date="13/05/2024"))],
+        "novel": lambda n: [MarkedLines(led_lines(n, reference="HDP-52731-RP-0019 / 44711"))],
+        "superscript": lambda n: [MarkedLines(led_lines(n, lead="Clearance \u00b9\u00b2 m"))],
+        "number": lambda n: [MarkedLines(led_lines(n, lead="Clearance 12 m"))],
+        "split": lambda n: [MarkedLines(led_lines(n)[:-1]), MarkedLines(led_lines(n)[-1:])],
+        "caption": lambda n: [MarkedLines(("Sampling plan", *led_lines(n)[1:]))],
+        "heading": lambda n: [MarkedLines((block[0], "Rev Reference", *led_lines(n)[2:]))],
+    }
+    for case, last in unlike.items():
+        assert numbers(f"led-{case}", led_from(4, last)) == [footer] * 3 + none[:1]
+    # Neither line of a wrapped count is part of its form: the teachers here print the count on
+    # one line or two, and every count and total is itself a number anchor.
+    teachers: dict[int, list[PdfLine]] = {
+        1: tagged(101, 110),
+        2: [MarkedLines((*block, "12/05/2024 102 of", "110"))],
+        3: tagged(103, 110),
+        4: [MarkedLines(led_lines(104, total=110))],
+    }
+    long_counts = [footer | {str(100 + n), "110"} for n in range(1, 5)]
+    assert numbers("led-long", teachers.__getitem__) == long_counts
+
     def captioned(caption: str) -> Footer:
         return lambda n: [MarkedLines((caption.format(n),))]
 

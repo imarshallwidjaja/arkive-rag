@@ -691,6 +691,12 @@ def _pdf_run(entry: str | MarkedLines | PlacedLine | StyledRun, line_end: str) -
 PdfRun = str | MarkedLines | PlacedLine | StyledRun
 
 
+def _run_texts(run: PdfRun) -> tuple[str, ...]:
+    if isinstance(run, str):
+        return (run,)
+    return run.lines if isinstance(run, MarkedLines) else (run.text,)
+
+
 def _pdf_lines(entry: PdfRun | tuple[PdfRun, ...]) -> str:
     if isinstance(entry, tuple):
         return "".join(_pdf_run(run, "") for run in entry) + "T* "
@@ -715,10 +721,14 @@ def write_pdf(
     objects = [b"<< /Type /Catalog /Pages 2 0 R >>", b""]
     page_ids: list[int] = []
     font_id = 3
-    objects.append(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
-    fonts = b"/F1 %d 0 R" % font_id
     lines_drawn = [line for lines in pages for line in lines]
     runs = [run for line in lines_drawn for run in (line if isinstance(line, tuple) else (line,))]
+    # Latin-1 text beyond ASCII (`\u00b2`) reads back only through WinAnsiEncoding, which a PDF
+    # that draws ASCII alone does without, so it is written as before.
+    drawn = "".join(text for run in runs for text in _run_texts(run))
+    encoding = b"" if drawn.isascii() else b" /Encoding /WinAnsiEncoding"
+    objects.append(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica%s >>" % encoding)
+    fonts = b"/F1 %d 0 R" % font_id
     # The oblique font's two resources belong only to a PDF that draws a styled run, so every
     # other PDF is written as before.
     if any(isinstance(run, StyledRun) for run in runs):

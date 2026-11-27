@@ -205,11 +205,17 @@ _EDGE_PAGE_NUMBER = re.compile(r"(\d{1,4})\s+(.+)|(.+?)\s+(\d{1,4})")
 # must hold no other `page` label.
 _PAGE_WORD = re.compile(r"(?<!\w)page(?!\w)")
 _PAGE_COUNTER = re.compile(r"(?<![\w.,])page (\d{1,4}) of (\d{1,4})(?=[)\].,;:]*(?: |$))")
-# A line that is a page count and nothing else (`2 of 110`, `Page 2 of 110`), or one led by a
-# numeric issue date (`29/08/2025 2 of 110`); `Table 2 of 3 results` is no page count. A count
-# may wrap before its total, onto a line that holds the total alone.
+# A line that is a page count and nothing else (`2 of 18`, `Page 2 of 18`), or one led by a
+# numeric issue date; `Table 2 of 3 results` is no page count. A count may wrap before its
+# total, onto a line that holds the total alone.
 _PAGE_COUNT_LINE = re.compile(
     r"(?:\d{1,2}/\d{1,2}/\d{4}[ \t]+)?(?:page[ \t]+)?(\d{1,4})[ \t]+of[ \t]+(\d{1,4})", re.I
+)
+_ISSUE_DATE = re.compile(r"\d{1,2}/\d{1,2}/\d{4}")
+# An issue-dated count led on its line by text, read with the total its line wraps onto: never
+# a page count alone (`_count_form`). The text must be words of letters only.
+_LED_PAGE_COUNT = re.compile(
+    r"(.*\S)[ \t]+(\d{1,2}/\d{1,2}/\d{4})[ \t]+(\d{1,4})[ \t]+of[ \t]+(\d{1,4})"
 )
 # A percentage, and a short integer followed by a unit of measure (`10 mm`, `5 kg/m3`): values
 # too short to be anchors alone, but never list markers or line numbers once a unit follows.
@@ -1570,13 +1576,37 @@ class NativePageEvidence:
     split: SplitNumber | None
 
 
+# A page count's key (the page minus the printed number, the total), its issue date, the first
+# two lines of the marked instance that holds it and that instance's number anchors without it.
+_CountForm = tuple[tuple[int, int], str, tuple[str, ...], frozenset[str]]
+
+
+def _count_form(
+    lines: Sequence[tuple[str, int | None]],
+    owner: int,
+    key: tuple[int, int],
+    date: str,
+    counter: set[int],
+) -> _CountForm:
+    """The form of the count `key` dated `date` that instance `owner` holds among `lines` on
+    the lines numbered in `counter`. The first two lines are read space-normalized."""
+    own = [(k, line) for k, (line, o) in enumerate(lines) if o == owner]
+    headings = tuple(" ".join(line.split()) for _, line in own[:2])
+    rest = "\n".join(line for k, line in own if k not in counter)
+    return key, date, headings, frozenset(fidelity_anchors(rest)[1])
+
+
 def native_page_evidence(pdf_bytes: bytes, page_texts: Sequence[str]) -> list[NativePageEvidence]:
     """For each page of a PDF whose native texts are `page_texts`, its typographic ranges
     (`_typographic_ranges`), its split number (`_split_number`) and the number anchors it holds
     only inside the PDF's own running pagination: typed `/Artifact` marked-content instances
     that each hold a whole line that is a page count (`_PAGE_COUNT_LINE`, or one wrapped before
     its total onto a line of the same instance that holds the total alone) whose number
-    advances with the page, the same count on at least RUNNING_COUNT_PAGES pages.
+    advances with the page, the same count on at least RUNNING_COUNT_PAGES pages. An instance
+    whose dated count is led on its line by text (`_LED_PAGE_COUNT`) runs too, but only in the
+    form (`_count_form`: count, date, first two lines and every other number anchor) of a dated
+    count line that stands alone on at least RUNNING_COUNT_PAGES pages; led counts never count
+    toward those pages.
 
     An instance that holds any part of a data filename neither counts toward those pages nor
     proves anything. A number is such an anchor only when it is an anchor of the lines those
@@ -1590,6 +1620,8 @@ def native_page_evidence(pdf_bytes: bytes, page_texts: Sequence[str]) -> list[Na
         document = _open_pdf(pdf_bytes)
     page_lines: list[list[tuple[str, int | None]]] = []
     page_counts: list[dict[int, set[tuple[int, int]]]] = []
+    page_led: list[list[tuple[int, _CountForm]]] = []
+    pages_per_form: Counter[_CountForm] = Counter()
     folios: list[_Folio | None] = []
     page_ranges: list[tuple[TypographicRange, ...]] = []
     page_splits: list[SplitNumber | None] = []
@@ -1607,22 +1639,51 @@ def native_page_evidence(pdf_bytes: bytes, page_texts: Sequence[str]) -> list[Na
             # The page's per-character arrays go before the next page is read.
             del marked, mapped
             counts: dict[int, set[tuple[int, int]]] = {}
-            for (line, owner), (after, after_owner) in pairwise([*lines, ("", None)]):
+            forms: set[_CountForm] = set()
+            led: list[tuple[int, _CountForm]] = []
+            for k, ((line, owner), (after, after_owner)) in enumerate(
+                pairwise([*lines, ("", None)])
+            ):
+                wraps = after_owner == owner and after.strip().isdigit()
                 match = _PAGE_COUNT_LINE.fullmatch(line.strip())
-                if match is None and after_owner == owner and after.strip().isdigit():
+                counter = {k}
+                if match is None and wraps:
                     match = _PAGE_COUNT_LINE.fullmatch(f"{line.strip()} {after.strip()}")
+                    counter.add(k + 1)
                 if owner is not None and match and 1 <= int(match[1]) <= int(match[2]):
-                    counts.setdefault(owner, set()).add((index + 1 - int(match[1]), int(match[2])))
+                    key = (index + 1 - int(match[1]), int(match[2]))
+                    counts.setdefault(owner, set()).add(key)
+                    if date := _ISSUE_DATE.match(line.strip()):
+                        forms.add(_count_form(lines, owner, key, date[0], counter))
+                elif owner is not None and wraps:
+                    lead = _LED_PAGE_COUNT.fullmatch(f"{line.strip()} {after.strip()}")
+                    if (
+                        lead
+                        and all(word.isalpha() for word in lead[1].split())
+                        and 1 <= int(lead[3]) <= int(lead[4])
+                    ):
+                        key = (index + 1 - int(lead[3]), int(lead[4]))
+                        led.append((owner, _count_form(lines, owner, key, lead[2], {k, k + 1})))
             page_lines.append(lines)
             page_counts.append(counts)
+            pages_per_form.update(forms)
+            page_led.append(led)
             folios.append(folio)
     pages_per_count = Counter(c for counts in page_counts for c in set().union(*counts.values()))
     running = {c for c, n in pages_per_count.items() if n >= RUNNING_COUNT_PAGES}
+    running_forms = {f for f, n in pages_per_form.items() if n >= RUNNING_COUNT_PAGES}
     evidence: list[NativePageEvidence] = []
-    for lines, counts, folio_line, ranges, split in zip(
-        page_lines, page_counts, _folio_lines(folios), page_ranges, page_splits, strict=True
+    for lines, counts, led, folio_line, ranges, split in zip(
+        page_lines,
+        page_counts,
+        page_led,
+        _folio_lines(folios),
+        page_ranges,
+        page_splits,
+        strict=True,
     ):
         proven = {scope for scope, keys in counts.items() if keys & running}
+        proven |= {scope for scope, form in led if form in running_forms}
         held = [owner in proven or k == folio_line for k, (_, owner) in enumerate(lines)]
         inside = "\n".join(line if h else "" for (line, _), h in zip(lines, held, strict=True))
         outside = "\n".join("" if h else line for (line, _), h in zip(lines, held, strict=True))

@@ -235,12 +235,18 @@ moved. Each PDF, Word and PowerPoint file follows one path:
    - An instance that holds any part of a data filename is set aside before
      anything is counted.
    - Every other instance takes part when it holds a line that is a page
-     count and nothing else (`2 of 110`, `Page 2 of 110`), optionally led by
-     a numeric issue date (`29/08/2025 2 of 110`; `_PAGE_COUNT_LINE`). The
+     count and nothing else (`2 of 18`, `Page 2 of 18`), optionally led by
+     a numeric issue date (`_PAGE_COUNT_LINE`). The
      count may wrap before its total, onto a line of the same instance that
      holds the total alone. The count's number must advance with the page, and
      the same count must stand
      in such an instance on at least three pages (`RUNNING_COUNT_PAGES`).
+   - An instance whose issue-dated count wraps before its total and is led on
+     its line by words of letters only (`_LED_PAGE_COUNT`) takes part only in
+     the form of dated counts that stand alone on at least three pages
+     (`_count_form`): the same count and issue date, the same first two lines
+     read space-normalized, and the same number anchors on every other line of
+     the instance. A led count never counts toward those three pages.
    - A number is exempt when it is an anchor of the lines those instances
      hold and of no other line of the page. The other lines are read
      unchanged, so a value on a line that mixes marked and unmarked text, or
