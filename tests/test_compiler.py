@@ -8,7 +8,7 @@ import shutil
 import subprocess
 import time
 import zipfile
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -54,6 +54,7 @@ from arkive_rag.compiler import (
     read_source,
     render_pdf,
     render_source,
+    running_pagination_numbers,
     section_pieces,
     split_table_block,
     strip_furniture,
@@ -100,6 +101,7 @@ from arkive_rag.passages import split_table_cells, standing_units, without_aside
 from arkive_rag.snapshot import TopicSnapshot, write_snapshot
 from tests.support import (
     FakeGateway,
+    MarkedLines,
     ScriptedOpenAI,
     sec,
     write_docx,
@@ -588,6 +590,7 @@ def test_fidelity_retry_at_high_effort_names_and_recovers_missing_numbers() -> N
         body_text=native,
         webp_bytes=b"RIFF....WEBP",
         prev_context=None,
+        running_pagination=None,
     )
 
     assert result == faithful
@@ -612,15 +615,19 @@ def test_fidelity_gate_accepts_the_first_attempt_at_its_own_threshold() -> None:
         body_text=native,
         webp_bytes=b"RIFF....WEBP",
         prev_context=None,
+        running_pagination=None,
     )
 
     assert gateway.transcribe_calls == [("low", ())]
 
 
 def test_fidelity_gate_fails_loudly_when_a_filename_stays_missing() -> None:
-    native = "Output raster harbour_dry_depth_thresh.tif"
-    lossy = page(block("paragraph", "Output raster file."))
+    native = "Output raster harbour_dry_depth_thresh.tif, area 59,494 ha"
+    lossy = page(block("paragraph", "Output raster file, area 59,494 ha."))
     gateway = FakeGateway(page_script=[lossy, lossy])
+
+    def unread_pagination() -> frozenset[str]:
+        raise AssertionError("no exempt number can rescue a page that lost a filename")
 
     with pytest.raises(TranscriptionFidelityError, match=r"memo\.pdf page 7.*thresh\.tif"):
         transcribe_with_fidelity(
@@ -631,8 +638,161 @@ def test_fidelity_gate_fails_loudly_when_a_filename_stays_missing() -> None:
             body_text=native,
             webp_bytes=b"RIFF....WEBP",
             prev_context=None,
+            running_pagination=unread_pagination,
         )
     assert gateway.transcribe_calls == [("low", ()), ("high", ("harbour_dry_depth_thresh.tif",))]
+
+
+def control_block(number: int, total: int, reference: str = "HDP-52731-RP-0019") -> list[str]:
+    """A nine-line document control table ending at its page count, as a running footer."""
+    return [
+        "UNCONTROLLED WHEN PRINTED",
+        "Rev Reference Author Approver Issue Date Page",
+        "4",
+        reference,
+        "Survey Office",
+        "A Example",
+        "Manager Works and",
+        "Approvals",
+        f"12/05/2024 {number} of {total}",
+    ]
+
+
+BODIES = [
+    ["Basin volume 812,400 m3", "Soundings 6,350 points", "Closing 610"],
+    ["Berth depth 14.2 m", "Dredged 3,180 m3", "Closing 620"],
+    ["Silt load 7,725 t", "Samples 4,471 cores", "Closing 630"],
+    ["Survey lines 9,034", "Spoil 2,615 m3", "Closing 640"],
+]
+
+
+PdfLine = str | MarkedLines | tuple[str | MarkedLines, ...]
+Footer = Callable[[int], Sequence[PdfLine]]
+
+
+def footer_pdf(path: Path, footer: Footer, bodies: Sequence[Sequence[PdfLine]] = BODIES) -> bytes:
+    pages = [[*body, *footer(n)] for n, body in enumerate(bodies, 1)]
+    return write_pdf(path, pages).read_bytes()
+
+
+def tagged(
+    number: int,
+    total: int = 4,
+    *,
+    tag: str = "Artifact",
+    properties: str = "<< /Type /Pagination /Subtype /Footer >>",
+    reference: str = "HDP-52731-RP-0019",
+    extra: tuple[str, ...] = (),
+) -> list[PdfLine]:
+    """The control table, with `extra` lines before it, drawn as one marked-content sequence,
+    a typed pagination artifact unless `tag` or `properties` say otherwise."""
+    lines = (*extra, *control_block(number, total, reference))
+    return [MarkedLines(lines, properties=properties, tag=tag)]
+
+
+def test_a_pdf_marked_running_footer_is_no_fidelity_anchor_once_the_page_would_fail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def read(data: bytes, transcripts: list[str]) -> FakeGateway:
+        # The transcriber omits the running footer, as PAGE_INSTRUCTIONS asks; both attempts
+        # of each page return the same transcript.
+        script = [page(block("paragraph", t)) for t in transcripts for _ in range(2)]
+        gateway = FakeGateway(page_script=script)
+        read_document(SourceFile("plan.pdf", Path("plan.pdf"), "pdf", 0), data, gateway)
+        return gateway
+
+    bodies = ["\n".join(body) for body in BODIES]
+    marked = footer_pdf(tmp_path / "marked.pdf", tagged)
+    footer_values = ("0019", "2024", "52731")
+
+    # Every request is the one the gate sent before: the footer values are named in the retry.
+    assert read(marked, bodies).transcribe_calls == [("low", ()), ("high", footer_values)] * 4
+    # The same control table drawn as plain text is body text: its values stay anchors.
+    plain = footer_pdf(tmp_path / "plain.pdf", lambda n: control_block(n, 4))
+    with pytest.raises(TranscriptionFidelityError, match=r"plan\.pdf page 1.*0019, 2024, 52731"):
+        read(plain, bodies)
+    # A body value lost beside the marked footer still fails the page.
+    lossy = [bodies[0].replace("6,350", "several"), *bodies[1:]]
+    with pytest.raises(TranscriptionFidelityError, match=r"plan\.pdf page 1.*6350"):
+        read(marked, lossy)
+    # A body value equal to a footer value stays an anchor of the page that repeats it.
+    repeating = [[*BODIES[0], "Reference 52731"], *BODIES[1:]]
+    repeated = footer_pdf(tmp_path / "repeated.pdf", tagged, repeating)
+    with pytest.raises(TranscriptionFidelityError, match=r"plan\.pdf page 1.*52731"):
+        read(repeated, bodies)
+
+    # A value whose digits are body text and whose percent sign opens the marked footer stays
+    # an anchor, even when the footer prints the same value whole.
+    def yields_footer(n: int) -> list[PdfLine]:
+        if n > 1:
+            return tagged(n, extra=("Yield 60%",))
+        return [("Recovery 60", MarkedLines(("%", "Yield 60%", *control_block(n, 4))))]
+
+    yields = footer_pdf(tmp_path / "split.pdf", yields_footer)
+    read(yields, [f"{bodies[0]}\nRecovery 60%", *bodies[1:]])
+    with pytest.raises(TranscriptionFidelityError, match=r"plan\.pdf page 1.*60%"):
+        read(yields, bodies)
+
+    # A failed read of the marks names the source.
+    def damaged(document: pdfium.PdfDocument, index: int) -> None:
+        raise pdfium.PdfiumError("damaged")
+
+    monkeypatch.setattr(compiler, "_marked_page", damaged)
+    with pytest.raises(ConversionError, match=r"plan\.pdf: cannot read page 1's marks: damaged"):
+        read(marked, bodies)
+
+
+def test_running_pagination_needs_a_typed_artifact_count_on_three_pages(tmp_path: Path) -> None:
+    def numbers(
+        name: str, footer: Footer, bodies: Sequence[Sequence[PdfLine]] = BODIES
+    ) -> list[set[str]]:
+        data = footer_pdf(tmp_path / f"{name}.pdf", footer, bodies)
+        texts = [text for text, _ in render_pdf(data)]
+        return [set(page) for page in running_pagination_numbers(data, texts)]
+
+    footer = {"0019", "2024", "52731"}
+    none = [set[str]()] * 4
+    block = control_block(1, 4)[:-1]
+    assert numbers("marked", tagged) == [footer] * 4
+    # A count that advances with the page from another start still runs.
+    assert numbers("offset", lambda n: tagged(n + 4, 12)) == [footer] * 4
+    assert numbers("three", tagged, BODIES[:3]) == [footer] * 3
+    # A count wrapped before its total, onto a line of its own, still counts.
+    wrapped = lambda n: [MarkedLines((*block, f"12/05/2024 {n} of", "4"))]  # noqa: E731
+    assert numbers("wrapped", wrapped) == [footer] * 4
+    # A body number printed beside a filename is still body text.
+    beside = [[*BODIES[0], "Cell 52731 grid.tif"], *BODIES[1:]]
+    assert numbers("beside", tagged, beside) == [{"0019", "2024"}] + [footer] * 3
+    # Too few pages, a count that does not advance, a count line that holds anything else or
+    # is not wholly in one marked instance, an untyped artifact, and a marked span that is not
+    # an artifact prove nothing.
+    assert numbers("short", tagged, BODIES[:2]) == none[:2]
+    assert numbers("fixed", lambda n: tagged(2)) == none
+    led = lambda n: [MarkedLines((*block, f"Approvals Manager 12/05/2024 {n} of", "4"))]  # noqa: E731
+    assert numbers("led", led) == none
+    split_total = lambda n: [MarkedLines((*block, f"12/05/2024 {n} of")), MarkedLines(("4",))]  # noqa: E731
+    assert numbers("split-total", split_total) == none
+
+    def captioned(caption: str) -> Footer:
+        return lambda n: [MarkedLines((caption.format(n),))]
+
+    assert numbers("caption", captioned("Table {} of 4: sample 44711 results")) == none
+    assert numbers("caption", captioned("Table {} of 4 sample 44711 results")) == none
+    crossing = lambda n: [("12/05/2024 ", MarkedLines((f"{n} of 4", *block)))]  # noqa: E731
+    assert numbers("crossing", crossing) == none
+    assert numbers("untyped", lambda n: tagged(n, properties="")) == none
+    assert numbers("span", lambda n: tagged(n, tag="Span", properties="<< /MCID 0 >>")) == none
+    # A footer that holds part of a data filename proves none of its values, and its count
+    # does not run: a footer that names a file on two of four pages proves nothing on the rest.
+    assert numbers("named", lambda n: tagged(n, reference="grid_52731.tif")) == none
+    named = lambda n: tagged(n, reference="grid_52731.tif" if n <= 2 else "HDP-52731")  # noqa: E731
+    assert numbers("named-twice", named) == none
+    # A page whose text is not the source's own has no proof.
+    data = footer_pdf(tmp_path / "marked.pdf", tagged)
+    texts = [text for text, _ in render_pdf(data)]
+    texts[1] = texts[1].replace("Closing 620", "Closing 621")
+    proofs = [set(p) for p in running_pagination_numbers(data, texts)]
+    assert proofs == [footer, set(), footer, footer]
 
 
 # Binding.

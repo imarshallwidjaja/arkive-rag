@@ -202,7 +202,37 @@ moved. Each PDF, Word and PowerPoint file follows one path:
    transcribed once more at high effort and the missing values are named in
    the request. After that retry, a missing filename or recall below 0.85
    raises `TranscriptionFidelityError` naming the file, page and missing
-   values, and the build stops.
+   values, and the build stops. Before raising, a PDF source gets one more
+   check of the retry's transcript, which sends no request: number anchors
+   that the PDF itself marks as running pagination are taken out of the
+   page's anchors (`running_pagination_numbers`). pdfium reads the marks from
+   the source bytes once per document, and only when a page reaches this
+   point with a numeric anchor and no missing filename; a failed read names
+   the file. The proof works on whole native-text lines:
+   - A line is held by an instance when everything on it except whitespace
+     lies in one `/Artifact` marked-content instance that has a `/Type`
+     entry. pdfium cannot read back the value of `/Type`, so only its
+     presence is checked, and the check trusts the PDF producer to mark only
+     furniture as an artifact.
+   - An instance that holds any part of a data filename is set aside before
+     anything is counted.
+   - Every other instance takes part when it holds a line that is a page
+     count and nothing else (`2 of 110`, `Page 2 of 110`), optionally led by
+     a numeric issue date (`29/08/2025 2 of 110`; `_PAGE_COUNT_LINE`). The
+     count may wrap before its total, onto a line of the same instance that
+     holds the total alone. The count's number must advance with the page, and
+     the same count must stand
+     in such an instance on at least three pages (`RUNNING_COUNT_PAGES`).
+   - A number is exempt when it is an anchor of the lines those instances
+     hold and of no other line of the page. The other lines are read
+     unchanged, so a value on a line that mixes marked and unmarked text, or
+     two instances, stays an anchor.
+
+   A page whose pdfium text does not map exactly onto its character index
+   (only a generated whitespace character may be missing), or does not equal
+   the rendered native text, has no exempt numbers. Filenames are never
+   exempt. Unmarked text is never exempt, however often it repeats, so a
+   deeper plain-text running block keeps its values as anchors.
 4. **Stitch sections.** `assemble_sections` keeps a heading stack (levels 1-4;
    a heading with level 0 counts as level 2) and starts a section at every
    heading; text before the first heading is `Overview`. A table block keeps

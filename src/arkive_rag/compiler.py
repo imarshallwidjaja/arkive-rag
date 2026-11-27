@@ -16,6 +16,7 @@ pass sends.
 
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import io
 import json
@@ -31,12 +32,14 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import FIRST_EXCEPTION, Future, ThreadPoolExecutor, wait
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
-from itertools import accumulate, groupby
+from functools import cache, partial
+from itertools import accumulate, groupby, pairwise
 from pathlib import Path
 from typing import Any, ClassVar, Literal, Protocol
 from xml.etree import ElementTree
 
 import pypdfium2 as pdfium
+import pypdfium2.raw as pdfium_c
 from PIL import Image
 
 from arkive_rag.induction import INDUCTION_EFFORTS, Checked, generate_checked, induce
@@ -149,6 +152,9 @@ TWO_PAGE_MIN_LINES = 5
 # A two-page document confirms furniture on its two outer lines at each edge only.
 EDGE_LINES = 4
 TWO_PAGE_EDGE_LINES = 2
+# A page count in a PDF's marked artifacts proves running pagination only when the same count,
+# its number advancing with the page, stands in an artifact on at least this many pages.
+RUNNING_COUNT_PAGES = 3
 
 # libpdfium and pypdfium2's object tracker are not thread-safe: every pdfium call
 # across all threads goes through this lock. It is reentrant so `_closing_pdf` can close a
@@ -174,6 +180,12 @@ _PAGE_LABEL = re.compile(
     r"\s*(?:page\s+\d{1,4}(?:\s+of\s+\d{1,4})?|\d{1,4}\s+of\s+\d{1,4})\s*", re.IGNORECASE
 )
 _EDGE_PAGE_NUMBER = re.compile(r"(\d{1,4})\s+(.+)|(.+?)\s+(\d{1,4})")
+# A line that is a page count and nothing else (`2 of 110`, `Page 2 of 110`), or one led by a
+# numeric issue date (`29/08/2025 2 of 110`); `Table 2 of 3 results` is no page count. A count
+# may wrap before its total, onto a line that holds the total alone.
+_PAGE_COUNT_LINE = re.compile(
+    r"(?:\d{1,2}/\d{1,2}/\d{4}[ \t]+)?(?:page[ \t]+)?(\d{1,4})[ \t]+of[ \t]+(\d{1,4})", re.I
+)
 # A percentage, and a short integer followed by a unit of measure (`10 mm`, `5 kg/m3`): values
 # too short to be anchors alone, but never list markers or line numbers once a unit follows.
 _PERCENT = re.compile(rf"{_SIGN}(?<![\d.,])\b\d+(?:[.,]\d+)?[ \t]*%")
@@ -949,12 +961,151 @@ def missing_anchors(
     return missing + sorted(numbers - emitted_numbers)
 
 
+def _lost_filename(missing: list[str], filenames: Sequence[FilenameAnchor]) -> bool:
+    return any(token == anchor.display for anchor in filenames for token in missing)
+
+
 def _fidelity_ok(
     missing: list[str], filenames: Sequence[FilenameAnchor], total: int, threshold: float
 ) -> bool:
-    if any(token == anchor.display for anchor in filenames for token in missing):
+    if _lost_filename(missing, filenames):
         return False
     return total == 0 or (total - len(missing)) / total >= threshold
+
+
+@dataclass(frozen=True)
+class _MarkedPage:
+    """A page's native text exactly as `render_pdf` reads it, and for each character the
+    typed `/Artifact` marked-content instance that holds it (numbered in order of first
+    appearance on the page), or None for content and for characters pdfium generates."""
+
+    text: str
+    scopes: tuple[int | None, ...]
+
+    def lines(self) -> list[tuple[str, int | None]]:
+        """Each line of the text, unchanged, with the instance that holds all of it: every
+        character but whitespace in that one instance, and whitespace in it or generated.
+        A blank line, or one that holds unmarked text or more than one instance, has None."""
+        result: list[tuple[str, int | None]] = []
+        start = 0
+        for line in self.text.split("\n"):
+            scopes = self.scopes[start : start + len(line)]
+            held = {s for c, s in zip(line, scopes, strict=True) if not c.isspace()}
+            spaced = {s for c, s in zip(line, scopes, strict=True) if c.isspace()} - {None}
+            owner = next(iter(held)) if len(held) == 1 and spaced <= held else None
+            result.append((line, owner))
+            start += len(line) + 1
+        return result
+
+
+def _artifact_scope(textobj: Any) -> int | None:
+    """The address of the first `/Artifact` mark with a `/Type` entry on a text object. A mark
+    is shared by every object of its marked-content instance, so the address names that
+    instance while its page is loaded. `/Type` is a PDF name, which pdfium's public API
+    cannot read back, so only its presence is checked."""
+    for index in range(pdfium_c.FPDFPageObj_CountMarks(textobj)):
+        mark = pdfium_c.FPDFPageObj_GetMark(textobj, index)
+        size = ctypes.c_ulong()
+        if not mark or not pdfium_c.FPDFPageObjMark_GetName(mark, None, 0, ctypes.byref(size)):
+            continue
+        name = (ctypes.c_ushort * (size.value // 2 + 1))()
+        pdfium_c.FPDFPageObjMark_GetName(mark, name, size.value, ctypes.byref(size))
+        if bytes(name)[: size.value].decode("utf-16-le").rstrip("\x00") == "Artifact" and (
+            pdfium_c.FPDFPageObjMark_GetParamValueType(mark, b"Type") == pdfium_c.FPDF_OBJECT_NAME
+        ):
+            address: int | None = ctypes.cast(mark, ctypes.c_void_p).value
+            return address
+    return None
+
+
+def _marked_page(document: pdfium.PdfDocument, index: int) -> _MarkedPage | None:
+    """The page's marked text, or None when its bounded text does not map onto pdfium's
+    character index. Each character of the bounded text must equal the indexed one; only a
+    whitespace character pdfium generated (a line break of zero size) may be missing from
+    it. The caller holds `_PDFIUM_LOCK`."""
+    page = document[index]
+    try:
+        textpage = page.get_textpage()
+        try:
+            text = textpage.get_text_bounded()
+            addresses: dict[int, int] = {}
+            scopes: list[int | None] = []
+            for i in range(textpage.count_chars()):
+                indexed = chr(pdfium_c.FPDFText_GetUnicode(textpage.raw, i))
+                textobj = pdfium_c.FPDFText_GetTextObject(textpage.raw, i)
+                char = text[len(scopes)] if len(scopes) < len(text) else None
+                if char != indexed:
+                    if textobj or not indexed.isspace():
+                        return None
+                    continue
+                address = _artifact_scope(textobj) if textobj else None
+                scopes.append(None if address is None else addresses.setdefault(address, i))
+            if len(scopes) != len(text):
+                return None
+        finally:
+            textpage.close()
+    finally:
+        page.close()
+    # `render_pdf` reads `\r\n` as `\n`.
+    kept = [i for i, c in enumerate(text) if not (c == "\r" and text[i + 1 : i + 2] == "\n")]
+    return _MarkedPage("".join(text[i] for i in kept), tuple(scopes[i] for i in kept))
+
+
+def running_pagination_numbers(pdf_bytes: bytes, page_texts: Sequence[str]) -> list[frozenset[str]]:
+    """For each page of a PDF whose native texts are `page_texts`, the number anchors it holds
+    only inside the PDF's own running pagination: typed `/Artifact` marked-content instances
+    that each hold a whole line that is a page count (`_PAGE_COUNT_LINE`, or one wrapped before
+    its total onto a line of the same instance that holds the total alone) whose number
+    advances with the page, the same count on at least RUNNING_COUNT_PAGES pages.
+
+    An instance that holds any part of a data filename neither counts toward those pages nor
+    proves anything. A number is such an anchor only when it is an anchor of the lines those
+    instances wholly hold and of no other line, each read unchanged, so a value on a line that
+    mixes them with body text, or with another instance, stays. A page whose text differs from
+    `page_texts` or cannot be mapped to its marks (`_marked_page`) has none.
+    """
+    with _PDFIUM_LOCK:
+        document = _open_pdf(pdf_bytes)
+    pages: list[_MarkedPage | None] = []
+    with _closing_pdf(document):
+        for index, native_text in enumerate(page_texts):
+            with _PDFIUM_LOCK:
+                try:
+                    marked = _marked_page(document, index)
+                except _PDFIUM_FAILURES as exc:
+                    raise ConversionError(f"cannot read page {index + 1}'s marks: {exc}") from exc
+            pages.append(marked if marked is not None and marked.text == native_text else None)
+    page_lines: list[list[tuple[str, int | None]]] = []
+    page_counts: list[dict[int, set[tuple[int, int]]]] = []
+    for index, marked in enumerate(pages):
+        lines: list[tuple[str, int | None]] = []
+        if marked is not None:
+            named = {
+                scope
+                for occurrence in _filename_occurrences(marked.text)
+                for scope in marked.scopes[occurrence.start : occurrence.end]
+            }
+            lines = [(line, None if owner in named else owner) for line, owner in marked.lines()]
+        counts: dict[int, set[tuple[int, int]]] = {}
+        for (line, owner), (after, after_owner) in pairwise([*lines, ("", None)]):
+            match = _PAGE_COUNT_LINE.fullmatch(line.strip())
+            if match is None and after_owner == owner and after.strip().isdigit():
+                match = _PAGE_COUNT_LINE.fullmatch(f"{line.strip()} {after.strip()}")
+            if owner is not None and match and 1 <= int(match[1]) <= int(match[2]):
+                counts.setdefault(owner, set()).add((index + 1 - int(match[1]), int(match[2])))
+        page_lines.append(lines)
+        page_counts.append(counts)
+    pages_per_count = Counter(c for counts in page_counts for c in set().union(*counts.values()))
+    running = {c for c, n in pages_per_count.items() if n >= RUNNING_COUNT_PAGES}
+    numbers: list[frozenset[str]] = []
+    for lines, counts in zip(page_lines, page_counts, strict=True):
+        proven = {scope for scope, keys in counts.items() if keys & running}
+        held = [owner in proven for _, owner in lines]
+        inside = "\n".join(line if h else "" for (line, _), h in zip(lines, held, strict=True))
+        outside = "\n".join("" if h else line for (line, _), h in zip(lines, held, strict=True))
+        pagination = fidelity_anchors(inside)[1] - fidelity_anchors(outside)[1] if proven else set()
+        numbers.append(frozenset(pagination))
+    return numbers
 
 
 @dataclass(frozen=True)
@@ -986,7 +1137,12 @@ def transcribe_with_fidelity(
     body_text: str,
     webp_bytes: bytes,
     prev_context: str | None,
+    running_pagination: Callable[[], frozenset[str]] | None,
 ) -> PageExtraction:
+    """Transcribe a page through `FIDELITY_ATTEMPTS`. When the last attempt fails, it is
+    checked once more without the anchors `running_pagination` proves to stand only in the
+    source PDF's running pagination (`running_pagination_numbers`), read only then; a source
+    that is not a PDF has none. Every request is the same either way."""
     filenames, numbers = fidelity_anchors(body_text)
     total = len(filenames) + len(numbers)
     missing: list[str] = []
@@ -1003,6 +1159,19 @@ def transcribe_with_fidelity(
         missing = missing_anchors(page_number, extraction, filenames, numbers)
         threshold = attempt.threshold if total >= 3 else attempt.few_anchor_threshold
         if _fidelity_ok(missing, filenames, total, threshold):
+            return extraction
+    # A lost filename fails the page whatever else is exempt, so the marks are not read.
+    if (
+        running_pagination is not None
+        and numbers
+        and not _lost_filename(missing, filenames)
+        and (pagination := running_pagination() & numbers)
+    ):
+        last = FIDELITY_ATTEMPTS[-1]
+        body_total = total - len(pagination)
+        threshold = last.threshold if body_total >= 3 else last.few_anchor_threshold
+        body_missing = [token for token in missing if token not in pagination]
+        if _fidelity_ok(body_missing, filenames, body_total, threshold):
             return extraction
     raise TranscriptionFidelityError(
         f"{rel_path} page {page_number}: transcript is missing {', '.join(missing)}"
@@ -1653,10 +1822,26 @@ def section_pieces(draft: SectionDraft, prose_kind: ChunkKind) -> tuple[ChunkPie
 # Reading.
 
 
+def _page_of_document(
+    by_page: Callable[[], list[frozenset[str]]], index: int
+) -> Callable[[], frozenset[str]]:
+    return lambda: by_page()[index]
+
+
 def _transcribe_pages(
-    gateway: LanguageGateway, source: SourceFile, rendered: Sequence[tuple[str, bytes]]
+    gateway: LanguageGateway,
+    source: SourceFile,
+    rendered: Sequence[tuple[str, bytes]],
+    pdf: bytes | None,
 ) -> list[tuple[int, PageExtraction]]:
-    furniture = find_furniture([text for text, _ in rendered])
+    """Transcribe each rendered page; `pdf` is the source's own bytes when it is a PDF, read
+    for its running pagination (once, for every page) only when a page fails fidelity."""
+    texts = [text for text, _ in rendered]
+    furniture = find_furniture(texts)
+    pagination = None
+    if pdf is not None:
+        by_page = partial(running_pagination_numbers, page_texts=texts)
+        pagination = cache(partial(_named, source, by_page, pdf))
     results: list[tuple[int, PageExtraction]] = []
     prev_context: str | None = None
     for index, (native_text, webp) in enumerate(rendered):
@@ -1669,6 +1854,7 @@ def _transcribe_pages(
             body_text=strip_furniture(native_text, furniture, index),
             webp_bytes=webp,
             prev_context=prev_context,
+            running_pagination=None if pagination is None else _page_of_document(pagination, index),
         )
         results.append((number, extraction))
         # Continuation flags use the preceding page's block tail. Changes propagate to the
@@ -2128,7 +2314,8 @@ def read_document(
     else:
         rendered = render_source(source, data, sha256, render_cache)
         embedded = rendered.metadata_date
-        transcribed = _transcribe_pages(gateway, source, rendered.pages)
+        pdf = data if source.format == "pdf" else None
+        transcribed = _transcribe_pages(gateway, source, rendered.pages, pdf)
         supplements = page_supplements(source, data, [native for native, _ in rendered.pages])
         drafts = assemble_sections(transcribed, supplements)
         pages = tuple(

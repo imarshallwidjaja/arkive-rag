@@ -627,20 +627,49 @@ class ScriptedOpenAI:
         )
 
 
+@dataclass(frozen=True)
+class MarkedLines:
+    """Lines a PDF draws inside one marked-content sequence, opened as its content stream
+    writes it: `/<tag> <properties> BDC`, or `/<tag> BMC` without properties."""
+
+    lines: tuple[str, ...]
+    properties: str = "<< /Type /Pagination /Subtype /Footer >>"
+    tag: str = "Artifact"
+
+
+def _pdf_show(text: str) -> str:
+    return f"({text.replace(chr(92), r'\\').replace('(', r'\(').replace(')', r'\)')}) Tj "
+
+
+def _pdf_run(entry: str | MarkedLines, line_end: str) -> str:
+    """One string or marked sequence; a marked sequence breaks the line between its lines and
+    ends with `line_end`, so in a tuple line its first line continues the line before it."""
+    if isinstance(entry, str):
+        return _pdf_show(entry) + line_end
+    opener = f"/{entry.tag} {entry.properties} BDC" if entry.properties else f"/{entry.tag} BMC"
+    return f"{opener} {'T* '.join(map(_pdf_show, entry.lines))}{line_end}EMC "
+
+
+def _pdf_lines(entry: str | MarkedLines | tuple[str | MarkedLines, ...]) -> str:
+    if isinstance(entry, tuple):
+        return "".join(_pdf_run(run, "") for run in entry) + "T* "
+    return _pdf_run(entry, "T* ")
+
+
 def write_pdf(
-    path: Path, pages: Sequence[Sequence[str]], info: Mapping[str, str] | None = None
+    path: Path,
+    pages: Sequence[Sequence[str | MarkedLines | tuple[str | MarkedLines, ...]]],
+    info: Mapping[str, str] | None = None,
 ) -> Path:
-    """Write a minimal Helvetica PDF with one text line per entry, and an info dictionary
-    (such as `{"CreationDate": "D:20250630164500Z"}`) when `info` is given."""
+    """Write a minimal Helvetica PDF with one text line per entry, each `MarkedLines` entry
+    drawn as one marked-content sequence, a tuple entry drawn as one line of its runs, and an
+    info dictionary (such as `{"CreationDate": "D:20250630164500Z"}`) when `info` is given."""
     objects = [b"<< /Type /Catalog /Pages 2 0 R >>", b""]
     page_ids: list[int] = []
     font_id = 3
     objects.append(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
     for lines in pages:
-        text = "".join(
-            f"({line.replace(chr(92), r'\\').replace('(', r'\(').replace(')', r'\)')}) Tj T* "
-            for line in lines
-        )
+        text = "".join(map(_pdf_lines, lines))
         stream = f"BT /F1 11 Tf 14 TL 60 780 Td {text}ET".encode("latin-1")
         objects.append(b"<< /Length %d >>\nstream\n%s\nendstream" % (len(stream), stream))
         content_id = len(objects)
