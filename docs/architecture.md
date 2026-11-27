@@ -199,7 +199,15 @@ moved. Each PDF, Word and PowerPoint file follows one path:
    followed by a unit of measure such as `10 mm` or `5 kg/m3` (written without
    the space and with the unit in lower case, so `10 MM` matches `10mm`; a bare
    list marker or line number has no unit and is no anchor). A value and its
-   unit or percent sign transcribed in two table cells still match. A filename that a narrow table cell wraps over up to six lines
+   unit or percent sign transcribed in two table cells still match. A
+   transcript may also set the unit in literal Markdown bold markers (`**`):
+   the value must be a whole one- or two-digit number, with any sign attached
+   to it, then spaces or tabs, then one pair of markers around exactly the
+   whole unit, all on one line of one part (a table cell's value and unit in
+   the same cell). Escaped, unmatched or other markers, a unit the markers cut
+   short, a value that ends a longer number and a sign standing apart from the
+   value earn no match. This reading parses no other Markdown and gives no
+   promise for code spans or text split across parts. A filename that a narrow table cell wraps over up to six lines
    of native text also accepts its rejoined form; each occurrence is its own
    anchor, so two wrapped names that end in the same fragment each need their
    own transcription, and a number inside a wrapped name (`dry_` / `2026` /

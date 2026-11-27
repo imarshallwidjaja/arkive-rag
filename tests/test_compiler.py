@@ -1858,6 +1858,77 @@ def test_unit_anchors_match_whole_units_whatever_their_spacing_or_micro_sign() -
     assert time.monotonic() - started < 1
 
 
+def test_a_whole_unit_in_markdown_bold_after_its_value_is_the_unit_anchor() -> None:
+    _, numbers = fidelity_anchors("(2) 70 km/hr on gravel; (3) -4 \u00b0C; (4) 15 m\u00b2")
+
+    def missing(*transcripts: str) -> list[str]:
+        blocks = [block("paragraph", transcript) for transcript in transcripts]
+        return missing_anchors(1, page(*blocks), (), numbers)
+
+    assert numbers == {"70km/hr", "-4\u00b0c", "15m2"}
+    faithful = "(2) 70 **km/hr** on gravel; (3) \u22124 **\u00b0C**; (4) 15 **m\u00b2**"
+    assert missing(faithful) == []
+    assert missing("| 70 **km/hr** | (-4 **\u00b0C**) |", "15 **m2**.") == []
+    # Only a matched pair of literal `**` around the whole unit, after the value and a space.
+    for altered in (
+        "80 **km/hr**",
+        "-70 **km/hr**",
+        "70 **km/h**",
+        "70 **km/hrs**",
+        "70**km/hr**",
+        "70\n**km/hr**",
+        "70 **km/hr",
+        "70 **km/hr*",
+        "70 *km/hr*",
+        "70 ***km/hr***",
+        "70 \\*\\*km/hr\\*\\*",
+        "70 **km/hr\\**",
+        "7**0 km/hr**",
+        "\u2077\u2070 **km/hr**",
+    ):
+        assert "70km/hr" in missing(altered), altered
+    assert missing("4 **\u00b0C**") == ["-4\u00b0c", "15m2", "70km/hr"]
+
+    def credited(transcript: str, anchor: str) -> bool:
+        return not missing_anchors(1, page(block("paragraph", transcript)), (), {anchor})
+
+    # The value is a whole short number, its sign its own: never a tail of a longer one.
+    for altered, anchor in (
+        ("\u2212 4 **\u00b0C**", "4\u00b0c"),
+        ("- 4 **\u00b0C**", "4\u00b0c"),
+        ("\u2212\u202f4 **\u00b0C**", "4\u00b0c"),
+        ("-\u00a04 **\u00b0C**", "4\u00b0c"),
+        ("\u00b9\u2075 **mm**", "15mm"),
+        ("1/5 **mm**", "5mm"),
+        ("2.5 **mm**", "5mm"),
+        ("1e5 **mm**", "5mm"),
+        ("10^5 **mm**", "5mm"),
+        ("2**m**-1", "2m"),
+    ):
+        assert not credited(altered, anchor), altered
+    # A unit the markers cut is no shorter unit, whatever continues it after them.
+    for cut, anchor in (
+        ("55 **dB**(A)", "55db"),
+        ("55 **dB** (A)", "55db"),
+        ("20 **\u00b0** C", "20\u00b0"),
+        ("10 **m**^2", "10m"),
+        ("10 **m**\u00b2", "10m"),
+        ("10 **m**2", "10m"),
+        ("10 **m**s", "10m"),
+        ("5 **kg**/m3", "5kg"),
+        ("5 **kg** / m3", "5kg"),
+        ("5 **kg** / m\u00b3", "5kg"),
+    ):
+        assert not credited(cut, anchor), cut
+    for whole, anchor in (
+        ("5 **m** / all buildings", "5m"),
+        ("5 **m**.", "5m"),
+        ("\u0665 **mm**", fidelity_anchors("\u0665 mm")[1].pop()),
+        ("-\n4 **\u00b0C**", "4\u00b0c"),
+    ):
+        assert credited(whole, anchor), whole
+
+
 def test_a_runaway_heading_is_cut_only_where_it_labels_section_text() -> None:
     heading = "Results " + "of the survey " * 400
     drafts = assemble_sections(

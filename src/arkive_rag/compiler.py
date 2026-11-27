@@ -236,6 +236,15 @@ _UNIT = rf"(?:{_UNITS})\d?(?:[ \t]*/[ \t]*(?:{_DENOMINATORS})\d?)*"
 _UNIT_NUMBER = re.compile(
     rf"({_SIGN}(?<![\d.,])\b\d{{1,2}})(?![\d.,]\d)[ \t]*({_UNIT})(?![\w/])", re.IGNORECASE
 )
+# A whole short value, spaces or tabs, then one pair of literal Markdown bold markers around
+# text with no marker, line break or edge space (`7 **mm**`): where a transcript may set a
+# unit in bold (`_bold_unit_anchors`). The value starts a line or follows a space, `(`, `[`
+# or `|`, so it is never the tail of a longer number (`1/5`, `2.5`, `10^5`); only closing
+# punctuation, then a space or the end, may follow the closing markers.
+_BOLD_AFTER_VALUE = re.compile(
+    r"(?<![^\s(\[|])(-?\d{1,2})[ \t]+\*\*([^*\s](?:[^*\n]*[^*\s])?)\*\*"
+    r"(?=[.,;:!?)\]|]*(?:\s|$))"
+)
 # A unit's power written as a superscript (`m²`) is the same anchor as one written inline.
 _SUPERSCRIPT_DIGITS = str.maketrans(
     "\u2070\u00b9\u00b2\u00b3\u2074\u2075\u2076\u2077\u2078\u2079", "0123456789"
@@ -869,6 +878,30 @@ def _number_anchors(text: str) -> set[str]:
     return {*_FORMATTED_NUMBER.findall(text), *integers, *percents, *units}
 
 
+def _bold_unit_anchors(markdown: str) -> set[str]:
+    """Unit anchors (`_number_anchors`) of values whose whole unit one part's Markdown sets in
+    bold after a space (`_BOLD_AFTER_VALUE`), read before escapes are removed so escaped
+    markers are no bold. The bold text must be the whole unit `_UNIT_NUMBER` reads with the
+    markers removed and the rest of the line in place, so a unit the markers cut
+    (`55 **dB** (A)`, `5 **kg** / m3`) is no shorter unit. A sign standing apart from the
+    value (`- 4 **mm**`) leaves the quantity unclear, so that value is no anchor."""
+    text = _normalize_numbers(markdown)
+    anchors: set[str] = set()
+    for bold in _BOLD_AFTER_VALUE.finditer(text):
+        before = bold.start()
+        while before and text[before - 1].isspace() and text[before - 1] != "\n":
+            before -= 1
+        if text[before - 1 : before] in ("-", "+", "\u00b1"):
+            continue
+        line_end = text.find("\n", bold.end())
+        rest = text[bold.end() : len(text) if line_end < 0 else line_end]
+        value, unit = bold[1], bold[2].translate(_SUPERSCRIPT_DIGITS)
+        plain = _UNIT_NUMBER.match(f"{value} {unit}{rest.translate(_SUPERSCRIPT_DIGITS)}")
+        if plain and plain.end(2) == len(value) + 1 + len(unit):
+            anchors.add("".join(plain[0].split()).casefold())
+    return anchors
+
+
 @dataclass(frozen=True)
 class FilenameAnchor:
     """One filename in native body text. `name` is the lowercased filename match, which for a
@@ -1038,15 +1071,19 @@ def missing_anchors(
     its unsigned counterpart. Each emitted filename occurrence satisfies one filename anchor
     at most, so a filename emitted once cannot stand in for two anchors that both accept it.
     Numbers are also read with filenames left in place, so a number that native text split
-    from a line-wrapped filename still matches the rejoined filename.
+    from a line-wrapped filename still matches the rejoined filename. A value whose whole
+    unit is set in Markdown bold within one part is its unit anchor (`_bold_unit_anchors`).
     """
-    emitted = _emitted_text(page_parts(page_number, extraction))
+    parts = page_parts(page_number, extraction)
+    emitted = _emitted_text(parts)
     occurrences = _filename_occurrences(emitted)
     emitted_numbers = _numbers_outside(emitted, occurrences)
     emitted_numbers |= _number_anchors(_normalize_numbers(emitted))
     # A value and its unit or percent sign in two table cells are read together, as the
     # native text layer runs them together.
     emitted_numbers |= _number_anchors(_normalize_numbers(emitted.replace("|", " ")))
+    for part in parts:
+        emitted_numbers |= _bold_unit_anchors(part.markdown)
     missing = sorted(a.display for a in _unmatched_filenames(filenames, occurrences))
     return missing + sorted(numbers - emitted_numbers)
 
