@@ -173,7 +173,17 @@ moved. Each PDF, Word and PowerPoint file follows one path:
    four and last four non-blank lines, `EDGE_LINES`, so a running header of up
    to four lines is furniture): a top line repeated as a top line, or a
    bottom line as a bottom line, exactly on three or more pages, or repeated
-   apart from a leading or trailing number that advances with the page; on a
+   apart from a leading or trailing number that advances with the page; a
+   line holding one labelled page counter (`Page 2 of 18`, number at most its
+   total, both whole fields, the total followed only by closing punctuation
+   before a space or the line end, so never `18/25` or `2024-10-01`; no other
+   `page` word; no part of a data filename) whose text apart from that number,
+   edge, non-blank rank from that edge and page-to-number offset repeat on
+   three or more pages. It votes only from the usual edge lines, halved on a
+   short page, and is then removed at its rank on every page, a short page
+   included. When only this rule removes the line, a blank line stays in its
+   place so the lines around it never join into a wrapped filename; a line
+   another rule removes is removed as before, with no blank; on a
    two-page document, such a line among the first two or last two non-blank
    lines (`TWO_PAGE_EDGE_LINES`) repeated at the same edge of both pages when
    both pages have at least five non-blank lines, the line is at most 120

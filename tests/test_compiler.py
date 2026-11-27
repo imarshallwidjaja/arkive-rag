@@ -2302,6 +2302,98 @@ def test_a_four_line_running_header_and_footer_are_furniture_not_fidelity_anchor
     assert numbers == {"22.5"}
 
 
+def test_a_running_page_counter_inside_a_header_line_is_furniture_at_its_own_rank() -> None:
+    def header(n: int, form: str = "Page {n} of 5") -> str:
+        return f"Tide Gauge Review {form.format(n=n)} 1 March 2024"
+
+    def page_text(n: int, top: str, middle: str = "") -> str:
+        return f"Harbour memo {n}\n{top}\nDepth {n}{n}.5 m\nNote {n}\n{middle}Survey {n}\nEnd {n}"
+
+    def numbers(pages: list[str], index: int) -> set[str]:
+        return fidelity_anchors(strip_furniture(pages[index], find_furniture(pages), index))[1]
+
+    pages = [page_text(n, header(n)) for n in (1, 2, 3, 4)]
+    pages[0] = pages[0].replace("Note 1", "Date: 1 March 2024")
+    # A short page loses the counter at its learned rank, though that rank is no edge line there.
+    pages.append(f"Harbour memo 5\n{header(5)}\nFigure 5")
+
+    assert [numbers(pages, i) for i in range(5)] == [
+        {"2024", "11.5"},
+        {"22.5"},
+        {"33.5"},
+        {"44.5"},
+        set(),
+    ]
+    # The body date on the first page stays an anchor: a transcript without it fails the gate,
+    # while a later page needs no header year.
+    first, second = (
+        fidelity_anchors(strip_furniture(t, find_furniture(pages), i))
+        for i, t in enumerate(pages[:2])
+    )
+    assert missing_anchors(1, page(block("paragraph", "Depth 11.5 m")), *first) == ["2024"]
+    assert missing_anchors(2, page(block("paragraph", "Depth 22.5 m")), *second) == []
+    # The same line in the middle of a page is body text.
+    repeated = [*pages[:4], page_text(5, header(5), middle=f"{header(5)}\n")]
+    assert numbers(repeated, 4) == {"2024", "55.5"}
+    # A counter one rank lower, or one that no longer tracks the page index, stays text.
+    lower = [*pages[:4], page_text(5, "Harbour", middle=f"{header(5)}\n").replace("Note 5\n", "")]
+    assert "2024" in numbers(lower, 4)
+    assert "2024" in numbers([*pages[:4], page_text(5, header(3))], 4)
+    # A counter line whose other text changes stays.
+    assert "2024" in numbers([*pages[:3], page_text(4, header(4).replace("Tide", "Tidal"))], 3)
+
+    def dropped(form: str, count: int = 4, after: str = "") -> bool:
+        texts = [page_text(n, header(n, form) + after) for n in range(1, count + 1)]
+        body = strip_furniture(texts[-1], find_furniture(texts), count - 1)
+        return header(count, form) not in body
+
+    assert dropped("Page {n} of 5")
+    assert dropped("(Page {n} of 5).")
+    # A bare count, a number that is not a whole field, a count past its total, a second page
+    # label, another number that changes with the page and a line holding a filename are no
+    # running counters, nor is a counter on the two pages of a two-page document.
+    assert not dropped("{n} of 5")
+    assert not dropped("Page {n}a of 5")
+    assert not dropped("Page {n} of 18/25")
+    assert not dropped("See Page {n} of 2024-10-01 field notes")
+    assert not dropped("Page {n} of 2")
+    assert not dropped("Page {n} of 5 see page 4")
+    assert not dropped("Rev {n} Page {n} of 5")
+    assert not dropped("Page {n} of 5 tide_grid.tif")
+    assert not dropped("Page {n} of 2", count=2)
+    # A counter line that ends in a fragment of a filename wrapped onto the next line stays.
+    assert not dropped("Page {n} of 5", after="_\ngrid.tif")
+    # Three short pages give no vote from a line in their middle.
+    short = [f"Harbour memo {n}\n{header(n)}\nFigure {n}" for n in (1, 2, 3)]
+    assert numbers(short, 1) == {"2024"}
+
+    # The removed line leaves a blank line, so a body value above it does not become a
+    # fragment of a filename below it.
+    def survey(n: int, first: str) -> str:
+        return f"{first}\nSurvey summary (Page {n} of 18)\ngrid_{n}.tif\nDepth {n}{n}.5 m\nEnd {n}"
+
+    surveys = [survey(n, f"Memo {n}") for n in (1, 2, 4)]
+    surveys.insert(2, survey(3, "Date: 2024."))
+    filenames, kept = fidelity_anchors(strip_furniture(surveys[2], find_furniture(surveys), 2))
+    assert ([f.display for f in filenames], kept) == (["grid_3.tif"], {"2024", "33.5"})
+
+    # Three qualifying pages of a longer document confirm a counter; two do not.
+    def votes(counted: int) -> str:
+        texts = [page_text(n, header(n) if n <= counted else f"Plain {n}") for n in range(1, 7)]
+        return strip_furniture(texts[0], find_furniture(texts), 0)
+
+    assert header(1) in votes(2)
+    assert header(1) not in votes(3)
+    # A footer counter one line above the last is removed from a short page, where that line
+    # is also the second from the top.
+    footers = [
+        f"Memo {n}\nBody {n}\nNote {n}\nMore {n}\n{header(n)}\nClose {c}"
+        for n, c in zip((1, 2, 3), "abc", strict=True)
+    ]
+    footers.append(f"Figure 4\n{header(4)}\nClose d")
+    assert strip_furniture(footers[3], find_furniture(footers), 3) == "Figure 4\n\nClose d"
+
+
 def test_two_wrapped_filenames_with_one_tail_are_two_anchors_and_hold_their_numbers() -> None:
     native = (
         "North north_\n2024_\ngrid.tif\nSouth south_\n2024_\ngrid.tif\n"

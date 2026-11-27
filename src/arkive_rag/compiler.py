@@ -188,6 +188,12 @@ _PAGE_LABEL = re.compile(
     r"\s*(?:page\s+\d{1,4}(?:\s+of\s+\d{1,4})?|\d{1,4}\s+of\s+\d{1,4})\s*", re.IGNORECASE
 )
 _EDGE_PAGE_NUMBER = re.compile(r"(\d{1,4})\s+(.+)|(.+?)\s+(\d{1,4})")
+# A labelled page counter (`page 2 of 18`) standing anywhere in a lowercased, space-normalized
+# line, its numbers whole fields: the total ends the line or a space, after closing punctuation
+# at most (`(Page 2 of 18).`), never a longer token (`18/25`, `2024-10-01`, `18.5`). The line
+# must hold no other `page` label.
+_PAGE_WORD = re.compile(r"(?<!\w)page(?!\w)")
+_PAGE_COUNTER = re.compile(r"(?<![\w.,])page (\d{1,4}) of (\d{1,4})(?=[)\].,;:]*(?: |$))")
 # A line that is a page count and nothing else (`2 of 110`, `Page 2 of 110`), or one led by a
 # numeric issue date (`29/08/2025 2 of 110`); `Table 2 of 3 results` is no page count. A count
 # may wrap before its total, onto a line that holds the total alone.
@@ -740,9 +746,41 @@ def _filename_lines(text: str) -> set[int]:
     }
 
 
+def _running_counter_lines(
+    lines: Sequence[str], filename_lines: set[int], page_index: int, depth: int
+) -> set[tuple[int, str]]:
+    """The index and running-counter key of each of a page's first and last `depth` non-blank
+    `lines` that holds one labelled page counter (`_PAGE_COUNTER`) with its number at most its
+    total and is not in `filename_lines` (`_filename_lines`): `counter-<edge> NUL <rank from
+    that edge> NUL <line before the number> NUL <line after it> NUL <page index - number>`.
+    On a page of fewer than `2 * depth` non-blank lines a line can hold a rank at both edges."""
+    nonblank = [i for i, line in enumerate(lines) if line.strip()]
+    ranked = [(i, "bottom", rank) for rank, i in enumerate(nonblank[::-1][:depth])]
+    ranked += [(i, "top", rank) for rank, i in enumerate(nonblank[:depth])]
+    keys: set[tuple[int, str]] = set()
+    for i, position, rank in ranked:
+        line = " ".join(lines[i].lower().split())
+        counter = _PAGE_COUNTER.search(line)
+        if (
+            counter is None
+            or len(_PAGE_WORD.findall(line)) != 1
+            or not 1 <= int(counter[1]) <= int(counter[2])
+            or i in filename_lines
+        ):
+            continue
+        before, after = line[: counter.start(1)], line[counter.end(1) :]
+        offset = page_index - int(counter[1])
+        keys.add((i, f"counter-{position}\x00{rank}\x00{before}\x00{after}\x00{offset}"))
+    return keys
+
+
 def find_furniture(page_texts: Sequence[str]) -> frozenset[str]:
     """Keys of top lines repeated as top lines, and bottom lines repeated as bottom lines, on
-    at least three pages, among the EDGE_LINES non-blank lines at each edge.
+    at least three pages, among the EDGE_LINES non-blank lines at each edge, and of running
+    page counters (`_running_counter_lines`) repeated with the same key on three pages. A
+    counter votes only from those edge lines, halved on a short page as `_edge_positions`
+    halves them, so a line in the middle of a short page never votes; `strip_furniture` then
+    removes a learned counter at its rank on every page, a short page included.
 
     A two-page document has no third page to confirm a running header, so there a line is
     furniture only when both pages repeat it at the same edge and pass
@@ -754,6 +792,10 @@ def find_furniture(page_texts: Sequence[str]) -> frozenset[str]:
     counts: Counter[str] = Counter()
     for index, text in enumerate(page_texts):
         counts.update(_page_furniture_keys(text, index))
+        lines = text.splitlines()
+        depth = min(EDGE_LINES, sum(1 for line in lines if line.strip()) // 2)
+        counters = _running_counter_lines(lines, _filename_lines(text), index, depth)
+        counts.update({key for _, key in counters})
     return frozenset(key for key, count in counts.items() if count >= 3)
 
 
@@ -766,7 +808,8 @@ def strip_furniture(text: str, furniture: frozenset[str], page_index: int) -> st
     outer = set(nonblank[:1] + nonblank[-1:])
     # A fragment of a filename wrapped over lines (`2026` above `-final.tif`) is never a page
     # number.
-    bounds = outer - _filename_lines(text)
+    filename_lines = _filename_lines(text)
+    bounds = outer - filename_lines
     dropped = {i for i in bounds if _BARE_PAGE_NUMBER.fullmatch(lines[i])}
     dropped |= {i for i in outer | set(edges) if _PAGE_LABEL.fullmatch(lines[i])}
     dropped |= {
@@ -774,7 +817,14 @@ def strip_furniture(text: str, furniture: frozenset[str], page_index: int) -> st
         for i, positions in edges.items()
         if any(_furniture_keys(lines[i], page_index, p) & furniture for p in positions)
     }
-    return "\n".join(line for i, line in enumerate(lines) if i not in dropped)
+    # A learned counter is removed at its own rank even on a page too short for that rank to
+    # be an edge line. Its line is left blank: a filename wraps across one line break only
+    # (`_WRAPPED_PREFIX`), so a body value above it never joins a filename below it.
+    counters = _running_counter_lines(lines, filename_lines, page_index, EDGE_LINES)
+    blanked = {i for i, key in counters if key in furniture}
+    return "\n".join(
+        "" if i in blanked else line for i, line in enumerate(lines) if i not in dropped
+    )
 
 
 def _normalize_numbers(text: str) -> str:
