@@ -102,6 +102,8 @@ from arkive_rag.snapshot import TopicSnapshot, write_snapshot
 from tests.support import (
     FakeGateway,
     MarkedLines,
+    PdfRun,
+    PlacedLine,
     ScriptedOpenAI,
     sec,
     write_docx,
@@ -793,6 +795,85 @@ def test_running_pagination_needs_a_typed_artifact_count_on_three_pages(tmp_path
     texts[1] = texts[1].replace("Closing 620", "Closing 621")
     proofs = [set(p) for p in running_pagination_numbers(data, texts)]
     assert proofs == [footer, set(), footer, footer]
+
+
+def test_running_pagination_holds_an_unmarked_foot_folio_both_neighbours_continue(
+    tmp_path: Path,
+) -> None:
+    # A folio is a number anchor only from 100, so the document runs to 104 pages.
+    pages = 104
+
+    def folio(n: int, *, text: str | None = None, y: float = 50) -> PdfRun:
+        # The folio alternates sides of the page, as on facing pages.
+        return PlacedLine(str(n) if text is None else text, 60 if n % 2 else 500, y)
+
+    def everywhere(**placed: Any) -> dict[int, list[PdfRun]]:
+        return {n: [folio(n, **placed)] for n in range(1, pages + 1)}
+
+    native: dict[str, list[str]] = {}
+
+    def numbers(
+        name: str,
+        changed: dict[int, list[PdfRun]] | None = None,
+        inherited: str = "",
+        crop: tuple[float, float] | None = None,
+    ) -> dict[int, set[str]]:
+        """The exempt numbers by page; `crop` narrows page 102's visible box to that x range."""
+        body: list[PdfRun] = ["Basin survey notes", "Closing 610"]
+        layout = [[*body, folio(n)] for n in range(1, pages + 1)]
+        for n, lines in (changed or {}).items():
+            layout[n - 1] = [*body, *lines]
+        data = write_pdf(tmp_path / f"{name}.pdf", layout, inherited=inherited).read_bytes()
+        document = pdfium.PdfDocument(data)
+        if crop is not None:
+            document[101].set_cropbox(crop[0], 0, crop[1], 842)
+            saved = io.BytesIO()
+            document.save(saved)
+            document.close()
+            data = saved.getvalue()
+            document = pdfium.PdfDocument(data)
+        # Each page's text as `render_pdf` reads it, without rendering 104 pages.
+        texts = [page.get_textpage().get_text_bounded().replace("\r\n", "\n") for page in document]
+        document.close()
+        native[name] = texts
+        proofs = running_pagination_numbers(data, texts)
+        return {n: set(p) for n, p in enumerate(proofs, 1) if p}
+
+    # The last page has no following folio to continue.
+    folios = {n: {str(n)} for n in (100, 101, 102, 103)}
+    assert numbers("folios") == folios
+    # A folio beyond the page count numbers no page of this document.
+    assert numbers("beyond", {n: [folio(n, text=str(n + 200))] for n in range(1, pages + 1)}) == {}
+    # A number above the bottom margin, or crossing into it, is no folio, however regular.
+    assert numbers("above", everywhere(y=150)) == {}
+    assert numbers("straddling", everywhere(y=101)) == {}
+    # The margin is measured from the foot of the visible box a page may inherit, and a number
+    # that box cuts is no folio.
+    visible = "/CropBox [0 100 595 842]"
+    assert numbers("inherited", everywhere(y=150), visible) == folios
+    assert numbers("clipped", everywhere(y=98), visible) == {}
+    # The same value in the body, plain or formatted, stays a body anchor.
+    repeated = {101: ["Station 101", folio(101)], 102: ["Yield 102%", folio(102)]}
+    assert numbers("repeated", repeated) == {100: {"100"}, 103: {"103"}}
+    # Page 102 has no folio, so neither it nor a neighbour that needs it proves anything: a cell
+    # on the folio's row, text just above it, a value out of sequence, a value at another
+    # distance from the foot, the fragment of a data filename wrapped onto its line, and turned
+    # text, whose place the page's geometry does not settle.
+    breaks = {
+        "turned": [PlacedLine("Axis", 300, 400, turned=True), folio(102)],
+        "row": [PlacedLine("Total", 300, 50), PlacedLine("Remarks", 60, 700), folio(102)],
+        "crowded": [PlacedLine("Note", 300, 64), folio(102)],
+        "sequence": [folio(102, text="120")],
+        "raised": [folio(102, y=80)],
+        "filename": [folio(102), PlacedLine("_grid.tif", 60, 700)],
+    }
+    for name, lines in breaks.items():
+        assert numbers(name, {102: lines}) == {100: {"100"}}, name
+    # A folio whose first or last digit the visible box cuts at its side is still read, but is
+    # no folio.
+    for name, x, crop in (("cut-right", 500, (0, 515)), ("cut-left", 45, (47.5, 595))):
+        assert numbers(name, {102: [PlacedLine("102", x, 50)]}, crop=crop) == {100: {"100"}}
+        assert native[name][101].endswith("\n102"), name
 
 
 # Binding.

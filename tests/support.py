@@ -637,20 +637,38 @@ class MarkedLines:
     tag: str = "Artifact"
 
 
+@dataclass(frozen=True)
+class PlacedLine:
+    """A line drawn from (`x`, `y`) points on the page, upward when `turned`; the lines after it
+    continue below it, or beside it when `turned`."""
+
+    text: str
+    x: float
+    y: float
+    turned: bool = False
+
+
 def _pdf_show(text: str) -> str:
     return f"({text.replace(chr(92), r'\\').replace('(', r'\(').replace(')', r'\)')}) Tj "
 
 
-def _pdf_run(entry: str | MarkedLines, line_end: str) -> str:
-    """One string or marked sequence; a marked sequence breaks the line between its lines and
-    ends with `line_end`, so in a tuple line its first line continues the line before it."""
+def _pdf_run(entry: str | MarkedLines | PlacedLine, line_end: str) -> str:
+    """One string, placed line or marked sequence; a marked sequence breaks the line between its
+    lines and ends with `line_end`, so in a tuple line its first line continues the line before
+    it."""
     if isinstance(entry, str):
         return _pdf_show(entry) + line_end
+    if isinstance(entry, PlacedLine):
+        matrix = "0 1 -1 0" if entry.turned else "1 0 0 1"
+        return f"{matrix} {entry.x} {entry.y} Tm {_pdf_show(entry.text)}{line_end}"
     opener = f"/{entry.tag} {entry.properties} BDC" if entry.properties else f"/{entry.tag} BMC"
     return f"{opener} {'T* '.join(map(_pdf_show, entry.lines))}{line_end}EMC "
 
 
-def _pdf_lines(entry: str | MarkedLines | tuple[str | MarkedLines, ...]) -> str:
+PdfRun = str | MarkedLines | PlacedLine
+
+
+def _pdf_lines(entry: PdfRun | tuple[PdfRun, ...]) -> str:
     if isinstance(entry, tuple):
         return "".join(_pdf_run(run, "") for run in entry) + "T* "
     return _pdf_run(entry, "T* ")
@@ -658,12 +676,15 @@ def _pdf_lines(entry: str | MarkedLines | tuple[str | MarkedLines, ...]) -> str:
 
 def write_pdf(
     path: Path,
-    pages: Sequence[Sequence[str | MarkedLines | tuple[str | MarkedLines, ...]]],
+    pages: Sequence[Sequence[PdfRun | tuple[PdfRun, ...]]],
     info: Mapping[str, str] | None = None,
+    inherited: str = "",
 ) -> Path:
     """Write a minimal Helvetica PDF with one text line per entry, each `MarkedLines` entry
-    drawn as one marked-content sequence, a tuple entry drawn as one line of its runs, and an
-    info dictionary (such as `{"CreationDate": "D:20250630164500Z"}`) when `info` is given."""
+    drawn as one marked-content sequence, each `PlacedLine` drawn where it says, a tuple entry
+    drawn as one line of its runs, and an info dictionary (such as
+    `{"CreationDate": "D:20250630164500Z"}`) when `info` is given. `inherited` holds entries
+    of the page tree that every page inherits, such as `/CropBox [0 100 595 842]`."""
     objects = [b"<< /Type /Catalog /Pages 2 0 R >>", b""]
     page_ids: list[int] = []
     font_id = 3
@@ -679,7 +700,8 @@ def write_pdf(
         )
         page_ids.append(len(objects))
     kids = " ".join(f"{pid} 0 R" for pid in page_ids)
-    objects[1] = f"<< /Type /Pages /Kids [{kids}] /Count {len(page_ids)} >>".encode()
+    tree = f"<< /Type /Pages {inherited} " if inherited else "<< /Type /Pages "
+    objects[1] = f"{tree}/Kids [{kids}] /Count {len(page_ids)} >>".encode()
     info_ref = b""
     if info:
         entries = " ".join(f"/{key} ({value})" for key, value in info.items())

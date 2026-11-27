@@ -204,11 +204,13 @@ moved. Each PDF, Word and PowerPoint file follows one path:
    raises `TranscriptionFidelityError` naming the file, page and missing
    values, and the build stops. Before raising, a PDF source gets one more
    check of the retry's transcript, which sends no request: number anchors
-   that the PDF itself marks as running pagination are taken out of the
-   page's anchors (`running_pagination_numbers`). pdfium reads the marks from
-   the source bytes once per document, and only when a page reaches this
-   point with a numeric anchor and no missing filename; a failed read names
-   the file. The proof works on whole native-text lines:
+   that stand only in the PDF's running pagination, either marked as such by
+   the PDF or an unmarked folio that its neighbouring pages corroborate, are
+   taken out of the page's anchors (`running_pagination_numbers`). pdfium
+   reads the marks and glyph positions from the source bytes once per
+   document, page by page, and only when a page reaches this point with a
+   numeric anchor and no missing filename; a failed read names the file. The
+   proof works on whole native-text lines:
    - A line is held by an instance when everything on it except whitespace
      lies in one `/Artifact` marked-content instance that has a `/Type`
      entry. pdfium cannot read back the value of `/Type`, so only its
@@ -227,11 +229,28 @@ moved. Each PDF, Word and PowerPoint file follows one path:
      hold and of no other line of the page. The other lines are read
      unchanged, so a value on a line that mixes marked and unmarked text, or
      two instances, stays an anchor.
+   - An unmarked folio is exempt on the same terms when both neighbouring
+     pages corroborate it (`_foot_folio`, `_folio_lines`). A folio is a line
+     that is a bare number of at most four digits, outside every data
+     filename, whose glyphs lie wholly in the bottom eighth of the page's
+     visible box (`FOLIO_MARGIN_PARTS`), with every other character of the
+     page at least 1.5 of its glyph heights above it (`FOLIO_CLEARANCE`). The
+     visible box is the crop box, inherited or not, cut to the media box;
+     native text is read within the same box, which still reads a glyph it
+     cuts at any edge, so a number with such a glyph is no folio. Other text
+     the box cuts at a side does not stop a folio. The pages before and after must hold the folios one less and one
+     more, each within one glyph height of the same distance from the foot of
+     its page's visible box, and no folio may
+     exceed the page count. The first and last pages, a page with any text
+     that is not upright or on a rotated page, and a page beside an unmapped
+     page get no folio exemption. A run of isolated numbers that advances by
+     one per page in the same bottom margin and stays within the page count
+     cannot be told apart from a folio, so it is exempt too.
 
    A page whose pdfium text does not map exactly onto its character index
    (only a generated whitespace character may be missing), or does not equal
    the rendered native text, has no exempt numbers. Filenames are never
-   exempt. Unmarked text is never exempt, however often it repeats, so a
+   exempt. Other unmarked text is never exempt, however often it repeats, so a
    deeper plain-text running block keeps its values as anchors.
 4. **Stitch sections.** `assemble_sections` keeps a heading stack (levels 1-4;
    a heading with level 0 counts as level 2) and starts a section at every

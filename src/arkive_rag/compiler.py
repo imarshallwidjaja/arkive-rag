@@ -20,6 +20,7 @@ import ctypes
 import hashlib
 import io
 import json
+import math
 import os
 import re
 import shutil
@@ -155,6 +156,13 @@ TWO_PAGE_EDGE_LINES = 2
 # A page count in a PDF's marked artifacts proves running pagination only when the same count,
 # its number advancing with the page, stands in an artifact on at least this many pages.
 RUNNING_COUNT_PAGES = 3
+# An unmarked folio is a bare number alone at the foot of a page: no other character of the page
+# reaches within FOLIO_CLEARANCE of its own glyph heights above it, and its glyphs lie wholly
+# inside the page's visible box, in its bottom 1/FOLIO_MARGIN_PARTS, a usual bottom margin.
+# Digits stand about 0.7 em tall, so lines set at 1.5 em leading leave about 1.1 digit heights
+# between their glyphs, and a cell on the folio's own row leaves none.
+FOLIO_CLEARANCE = 1.5
+FOLIO_MARGIN_PARTS = 8
 
 # libpdfium and pypdfium2's object tracker are not thread-safe: every pdfium call
 # across all threads goes through this lock. It is reentrant so `_closing_pdf` can close a
@@ -977,10 +985,18 @@ def _fidelity_ok(
 class _MarkedPage:
     """A page's native text exactly as `render_pdf` reads it, and for each character the
     typed `/Artifact` marked-content instance that holds it (numbered in order of first
-    appearance on the page), or None for content and for characters pdfium generates."""
+    appearance on the page), or None for content and for characters pdfium generates.
+
+    `spans` holds each character's glyph box (left, bottom, right, top) in points from the
+    lower left corner of the page's visible box, or None for a generated character and for
+    every character that is not upright on an unrotated page. `width` and `height` are the
+    visible box's size in points."""
 
     text: str
     scopes: tuple[int | None, ...]
+    spans: tuple[tuple[float, float, float, float] | None, ...]
+    width: float
+    height: float
 
     def lines(self) -> list[tuple[str, int | None]]:
         """Each line of the text, unchanged, with the instance that holds all of it: every
@@ -1025,11 +1041,17 @@ def _marked_page(document: pdfium.PdfDocument, index: int) -> _MarkedPage | None
     it. The caller holds `_PDFIUM_LOCK`."""
     page = document[index]
     try:
+        # The visible box: the crop box, inherited or not, cut to the media box. Native text is
+        # read within it.
+        side, foot, edge, top = page.get_bbox()
+        upright_page = page.get_rotation() == 0
         textpage = page.get_textpage()
         try:
             text = textpage.get_text_bounded()
             addresses: dict[int, int] = {}
             scopes: list[int | None] = []
+            spans: list[tuple[float, float, float, float] | None] = []
+            box = [ctypes.c_double() for _ in range(4)]
             for i in range(textpage.count_chars()):
                 indexed = chr(pdfium_c.FPDFText_GetUnicode(textpage.raw, i))
                 textobj = pdfium_c.FPDFText_GetTextObject(textpage.raw, i)
@@ -1040,6 +1062,18 @@ def _marked_page(document: pdfium.PdfDocument, index: int) -> _MarkedPage | None
                     continue
                 address = _artifact_scope(textobj) if textobj else None
                 scopes.append(None if address is None else addresses.setdefault(address, i))
+                # GetCharAngle answers -1 on failure, which is not upright.
+                angle = pdfium_c.FPDFText_GetCharAngle(textpage.raw, i) if textobj else -1.0
+                placed = (
+                    upright_page
+                    and abs(math.remainder(angle, math.tau)) < 1e-3
+                    and pdfium_c.FPDFText_GetCharBox(textpage.raw, i, *map(ctypes.byref, box))
+                )
+                # GetCharBox fills left, right, bottom, top.
+                left, right, bottom, high = (b.value for b in box)
+                spans.append(
+                    (left - side, bottom - foot, right - side, high - foot) if placed else None
+                )
             if len(scopes) != len(text):
                 return None
         finally:
@@ -1048,7 +1082,89 @@ def _marked_page(document: pdfium.PdfDocument, index: int) -> _MarkedPage | None
         page.close()
     # `render_pdf` reads `\r\n` as `\n`.
     kept = [i for i, c in enumerate(text) if not (c == "\r" and text[i + 1 : i + 2] == "\n")]
-    return _MarkedPage("".join(text[i] for i in kept), tuple(scopes[i] for i in kept))
+    return _MarkedPage(
+        "".join(text[i] for i in kept),
+        tuple(scopes[i] for i in kept),
+        tuple(spans[i] for i in kept),
+        edge - side,
+        top - foot,
+    )
+
+
+@dataclass(frozen=True)
+class _Folio:
+    """A bare number alone at a page's foot: its value, its line, and its glyphs' bottom and
+    height in points."""
+
+    value: int
+    line: int
+    bottom: float
+    height: float
+
+
+def _foot_folio(page: _MarkedPage, named: Sequence[_FilenameOccurrence]) -> _Folio | None:
+    """The line of `page` that is a bare number (`_BARE_PAGE_NUMBER`), outside every data
+    filename in `named`, whose glyphs lie wholly inside the page's visible box and in its bottom
+    1/FOLIO_MARGIN_PARTS, with every other character at least FOLIO_CLEARANCE of its glyph
+    height above it; None when there is no such line or any character's place is unknown
+    (`_MarkedPage.spans`). Only the folio's own glyphs must lie inside the box sideways."""
+    characters = enumerate(zip(page.text, page.spans, strict=True))
+    glyphs = [(i, s) for i, (c, s) in characters if not c.isspace()]
+    placed = [(i, s) for i, s in glyphs if s is not None]
+    if len(placed) < len(glyphs):
+        return None
+    start = 0
+    for index, line in enumerate(page.text.split("\n")):
+        end = start + len(line)
+        if _BARE_PAGE_NUMBER.fullmatch(line) and not any(
+            o.start < end and start < o.end for o in named
+        ):
+            own = [s for i, s in placed if start <= i < end]
+            bottom, top = min(s[1] for s in own), max(s[3] for s in own)
+            inside = all(s[0] >= 0 and s[2] <= page.width for s in own)
+            clear = top + FOLIO_CLEARANCE * (top - bottom)
+            if (
+                inside
+                and 0 <= bottom < top <= page.height / FOLIO_MARGIN_PARTS
+                and all(s[1] >= clear for i, s in placed if not start <= i < end)
+            ):
+                return _Folio(int(line), index, bottom, top - bottom)
+        start = end + 1
+    return None
+
+
+def _page_pagination_evidence(
+    marked: _MarkedPage | None,
+) -> tuple[list[tuple[str, int | None]], _Folio | None]:
+    """Each line of a mapped page with the marked instance that holds it (`_MarkedPage.lines`),
+    or None for an instance that holds any part of a data filename, and the page's foot folio
+    (`_foot_folio`). An unmapped page has neither."""
+    if marked is None:
+        return [], None
+    named = _filename_occurrences(marked.text)
+    scopes = {scope for o in named for scope in marked.scopes[o.start : o.end]}
+    lines = [(line, None if owner in scopes else owner) for line, owner in marked.lines()]
+    return lines, _foot_folio(marked, named)
+
+
+def _folio_lines(folios: Sequence[_Folio | None]) -> list[int | None]:
+    """For each page, the line of its foot folio when both neighbouring pages hold the folios
+    one before and one after it, each standing within one of its glyph heights of the same
+    distance from its page's foot, and no folio exceeds the page count; otherwise None. The
+    first and last pages have no such line."""
+    lines: list[int | None] = [None] * len(folios)
+    for index in range(1, len(folios) - 1):
+        before, here, after = folios[index - 1 : index + 2]
+        if (
+            before is not None
+            and here is not None
+            and after is not None
+            and (before.value, after.value) == (here.value - 1, here.value + 1)
+            and after.value <= len(folios)
+            and all(abs(f.bottom - here.bottom) <= here.height for f in (before, after))
+        ):
+            lines[index] = here.line
+    return lines
 
 
 def running_pagination_numbers(pdf_bytes: bytes, page_texts: Sequence[str]) -> list[frozenset[str]]:
@@ -1061,12 +1177,16 @@ def running_pagination_numbers(pdf_bytes: bytes, page_texts: Sequence[str]) -> l
     An instance that holds any part of a data filename neither counts toward those pages nor
     proves anything. A number is such an anchor only when it is an anchor of the lines those
     instances wholly hold and of no other line, each read unchanged, so a value on a line that
-    mixes them with body text, or with another instance, stays. A page whose text differs from
-    `page_texts` or cannot be mapped to its marks (`_marked_page`) has none.
+    mixes them with body text, or with another instance, stays. An unmarked folio that both
+    neighbouring pages corroborate (`_folio_lines`) is running pagination too, on the same
+    terms. A page whose text differs from `page_texts` or cannot be mapped to its marks
+    (`_marked_page`) has none, and corroborates no neighbour.
     """
     with _PDFIUM_LOCK:
         document = _open_pdf(pdf_bytes)
-    pages: list[_MarkedPage | None] = []
+    page_lines: list[list[tuple[str, int | None]]] = []
+    page_counts: list[dict[int, set[tuple[int, int]]]] = []
+    folios: list[_Folio | None] = []
     with _closing_pdf(document):
         for index, native_text in enumerate(page_texts):
             with _PDFIUM_LOCK:
@@ -1074,36 +1194,34 @@ def running_pagination_numbers(pdf_bytes: bytes, page_texts: Sequence[str]) -> l
                     marked = _marked_page(document, index)
                 except _PDFIUM_FAILURES as exc:
                     raise ConversionError(f"cannot read page {index + 1}'s marks: {exc}") from exc
-            pages.append(marked if marked is not None and marked.text == native_text else None)
-    page_lines: list[list[tuple[str, int | None]]] = []
-    page_counts: list[dict[int, set[tuple[int, int]]]] = []
-    for index, marked in enumerate(pages):
-        lines: list[tuple[str, int | None]] = []
-        if marked is not None:
-            named = {
-                scope
-                for occurrence in _filename_occurrences(marked.text)
-                for scope in marked.scopes[occurrence.start : occurrence.end]
-            }
-            lines = [(line, None if owner in named else owner) for line, owner in marked.lines()]
-        counts: dict[int, set[tuple[int, int]]] = {}
-        for (line, owner), (after, after_owner) in pairwise([*lines, ("", None)]):
-            match = _PAGE_COUNT_LINE.fullmatch(line.strip())
-            if match is None and after_owner == owner and after.strip().isdigit():
-                match = _PAGE_COUNT_LINE.fullmatch(f"{line.strip()} {after.strip()}")
-            if owner is not None and match and 1 <= int(match[1]) <= int(match[2]):
-                counts.setdefault(owner, set()).add((index + 1 - int(match[1]), int(match[2])))
-        page_lines.append(lines)
-        page_counts.append(counts)
+            lines, folio = _page_pagination_evidence(
+                marked if marked is not None and marked.text == native_text else None
+            )
+            # The page's per-character arrays go before the next page is read.
+            del marked
+            counts: dict[int, set[tuple[int, int]]] = {}
+            for (line, owner), (after, after_owner) in pairwise([*lines, ("", None)]):
+                match = _PAGE_COUNT_LINE.fullmatch(line.strip())
+                if match is None and after_owner == owner and after.strip().isdigit():
+                    match = _PAGE_COUNT_LINE.fullmatch(f"{line.strip()} {after.strip()}")
+                if owner is not None and match and 1 <= int(match[1]) <= int(match[2]):
+                    counts.setdefault(owner, set()).add((index + 1 - int(match[1]), int(match[2])))
+            page_lines.append(lines)
+            page_counts.append(counts)
+            folios.append(folio)
     pages_per_count = Counter(c for counts in page_counts for c in set().union(*counts.values()))
     running = {c for c, n in pages_per_count.items() if n >= RUNNING_COUNT_PAGES}
     numbers: list[frozenset[str]] = []
-    for lines, counts in zip(page_lines, page_counts, strict=True):
+    for lines, counts, folio_line in zip(
+        page_lines, page_counts, _folio_lines(folios), strict=True
+    ):
         proven = {scope for scope, keys in counts.items() if keys & running}
-        held = [owner in proven for _, owner in lines]
+        held = [owner in proven or k == folio_line for k, (_, owner) in enumerate(lines)]
         inside = "\n".join(line if h else "" for (line, _), h in zip(lines, held, strict=True))
         outside = "\n".join("" if h else line for (line, _), h in zip(lines, held, strict=True))
-        pagination = fidelity_anchors(inside)[1] - fidelity_anchors(outside)[1] if proven else set()
+        pagination = (
+            fidelity_anchors(inside)[1] - fidelity_anchors(outside)[1] if any(held) else set()
+        )
         numbers.append(frozenset(pagination))
     return numbers
 
