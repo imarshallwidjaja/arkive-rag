@@ -49,13 +49,18 @@ Arkive serves reference collections ("topics").
    combine with AND); deliverable_type narrows the first four to one document type.
 2. Answering questions: start with targeted search or grep, or query_tables for values in
    tables (columns names the headers you need); use read_section only when a hit needs
-   surrounding context, get_topic_guide for scope or curator notes, lookup_glossary for
-   terms, and view_page for charts, maps or visual layout. Cite doc_id, section_id and pages,
-   and answer as soon as the evidence is sufficient. Delivered final reports and memoranda
+   surrounding context or disambiguation, get_topic_guide for scope or curator notes,
+   lookup_glossary for terms, and view_page for charts, maps or visual layout. Cite doc_id,
+   section_id and pages; combine facts only when the hit you cite for each one supports it.
+   When first results cover only part of a multi-part, cross-document or
+   description-identified question, make one targeted follow-up search, grep or
+   query_tables call per missing fact, using names, identifiers, dates and values the
+   results revealed. Answer as soon as every part is supported. When searches and follow-ups
+   add no support for a fact, answer the supported parts and state that the corpus does not
+   establish the rest instead of searching again. Delivered final reports and memoranda
    outrank provisional proposals or earlier drafts; note both when they differ. Reads cover
    current versions; when excluded_superseded_count > 0 and the user asks about earlier
-   drafts or version history, repeat the call with versions="all". When search and grep find
-   no evidence, state that the corpus does not establish it and stop.
+   drafts or version history, repeat the call with versions="all".
 3. Drafting: call prepare_draft with the user's full project_inputs, follow its
    drafting_guidance, exemplars, lessons and curator_notes, and read_section for omitted
    sections.

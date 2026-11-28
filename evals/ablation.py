@@ -9,6 +9,9 @@ case, made when the first ranking has validated the case.
 
 A case is *complete* at rank r when the top-r prefix jointly covers every required fact group
 and every expected document; multi-fact cases may need several chunks before they complete.
+Fact groups match against the text context an agent sees for each hit: its document title,
+heading path and chunk content. A phrase must occur within one of those fields of one hit,
+never stitched across fields or hits.
 """
 
 from __future__ import annotations
@@ -33,16 +36,26 @@ class RankedText(Protocol):
     @property
     def doc_id(self) -> str: ...
     @property
+    def doc_title(self) -> str: ...
+    @property
+    def heading_path(self) -> str: ...
+    @property
     def content(self) -> str: ...
 
 
 def first_satisfying_rank(case: RetrievalCase, ranking: Sequence[RankedText]) -> int | None:
-    """Smallest r in 1..TOP_K whose prefix ranking[:r] holds every group and expected doc."""
+    """Smallest r in 1..TOP_K whose prefix ranking[:r] holds every group and expected doc.
+    Each group must match within one field (title, heading path or content) of one hit;
+    different groups may match different fields or hits."""
     for r in range(1, min(TOP_K, len(ranking)) + 1):
         prefix = ranking[:r]
         docs = {hit.doc_id for hit in prefix}
-        if all(doc in docs for doc in case.expected_docs) and satisfies_groups(
-            "\n".join(hit.content for hit in prefix), case.required_groups
+        fields = [
+            field for hit in prefix for field in (hit.doc_title, hit.heading_path, hit.content)
+        ]
+        if all(doc in docs for doc in case.expected_docs) and all(
+            any(satisfies_groups(field, (group,)) for field in fields)
+            for group in case.required_groups
         ):
             return r
     return None

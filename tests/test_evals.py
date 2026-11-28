@@ -127,10 +127,12 @@ def holdout_task(pack: EvalPack) -> Holdout:
 class RankedChunk:
     doc_id: str
     content: str
+    doc_title: str = ""
+    heading_path: str = ""
 
 
-def chunk(doc_id: str, content: str) -> RankedChunk:
-    return RankedChunk(doc_id, content)
+def chunk(doc_id: str, content: str, doc_title: str = "", heading_path: str = "") -> RankedChunk:
+    return RankedChunk(doc_id, content, doc_title, heading_path)
 
 
 def retrieval_case(groups: list[list[str]], docs: tuple[str, ...] = ()) -> RetrievalCase:
@@ -364,6 +366,13 @@ def test_first_satisfying_rank_needs_every_group_and_expected_doc_within_the_pre
     assert first_satisfying_rank(case, wrong_doc) is None
     beyond_top_k = [chunk("doc_001", "x")] * 5 + [chunk("doc_014", "211.4 215.8")]
     assert first_satisfying_rank(case, beyond_top_k) is None
+    titled = retrieval_case([["Estuary Survey"], ["Northern Basin"], ["215.8"]], ("doc_014",))
+    content_only = [chunk("doc_014", "median 215.8 mm")]
+    assert first_satisfying_rank(titled, content_only) is None
+    in_context = [chunk("doc_014", "median 215.8 mm", "Estuary Survey", "Results > Northern Basin")]
+    assert first_satisfying_rank(titled, in_context) == 1
+    across_fields = retrieval_case([["Survey Results"]], ("doc_014",))
+    assert first_satisfying_rank(across_fields, in_context) is None
 
 
 def test_rank_summary_computes_completion_rates_and_mrr() -> None:
@@ -999,13 +1008,18 @@ Arkive serves reference collections ("topics").
    combine with AND); deliverable_type narrows the first four to one document type.
 2. Answering questions: start with targeted search or grep, or query_tables for values in
    tables (columns names the headers you need); use read_section only when a hit needs
-   surrounding context, get_topic_guide for scope or curator notes, lookup_glossary for
-   terms, and view_page for charts, maps or visual layout. Cite doc_id, section_id and pages,
-   and answer as soon as the evidence is sufficient. Delivered final reports and memoranda
+   surrounding context or disambiguation, get_topic_guide for scope or curator notes,
+   lookup_glossary for terms, and view_page for charts, maps or visual layout. Cite doc_id,
+   section_id and pages; combine facts only when the hit you cite for each one supports it.
+   When first results cover only part of a multi-part, cross-document or
+   description-identified question, make one targeted follow-up search, grep or
+   query_tables call per missing fact, using names, identifiers, dates and values the
+   results revealed. Answer as soon as every part is supported. When searches and follow-ups
+   add no support for a fact, answer the supported parts and state that the corpus does not
+   establish the rest instead of searching again. Delivered final reports and memoranda
    outrank provisional proposals or earlier drafts; note both when they differ. Reads cover
    current versions; when excluded_superseded_count > 0 and the user asks about earlier
-   drafts or version history, repeat the call with versions="all". When search and grep find
-   no evidence, state that the corpus does not establish it and stop.
+   drafts or version history, repeat the call with versions="all".
 3. Drafting: call prepare_draft with the user's full project_inputs, follow its
    drafting_guidance, exemplars, lessons and curator_notes, and read_section for omitted
    sections.
