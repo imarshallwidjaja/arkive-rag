@@ -950,6 +950,99 @@ def test_running_pagination_holds_an_unmarked_foot_folio_both_neighbours_continu
         assert native[name][101].endswith("\n102"), name
 
 
+def test_running_pagination_holds_a_labelled_page_number_line_at_its_learned_rank(
+    tmp_path: Path,
+) -> None:
+    # A page number is a number anchor only from 100, so the document runs to 104 pages, and
+    # page 102 holds only its two marked header lines and a figure caption.
+    pages, sparse = 104, 102
+    header = MarkedLines(("Harbour Works Programme",))
+    caption = "Figure 3: Sounding stations near the berth"
+    body = ["Basin survey notes", "Soundings logged", "Closing 610"]
+
+    def label(n: int, *, leading: bool = False) -> str:
+        return f"{n} Port Survey Authority" if leading else f"Port Survey Authority {n}"
+
+    def marked(n: int) -> list[PdfRun]:
+        return [header, MarkedLines((label(n),))]
+
+    def numbers(
+        name: str,
+        ordinary: Callable[[int], list[PdfRun]] = lambda n: [*marked(n), *body],
+        changed: dict[int, list[PdfRun]] | None = None,
+    ) -> dict[int, set[str]]:
+        layout = [ordinary(n) for n in range(1, pages + 1)]
+        for n, lines in (changed or {sparse: [*marked(sparse), caption]}).items():
+            layout[n - 1] = lines
+        data = write_pdf(tmp_path / f"{name}.pdf", layout).read_bytes()
+        document = pdfium.PdfDocument(data)
+        texts = [page.get_textpage().get_text_bounded().replace("\r\n", "\n") for page in document]
+        document.close()
+        proofs = [p.pagination for p in native_page_evidence(data, texts)]
+        return {n: set(p) for n, p in enumerate(proofs, 1) if p}
+
+    learned = {n: {str(n)} for n in range(100, pages + 1)}
+    assert numbers("labelled") == learned
+    # Three full pages teach the line.
+    assert numbers(
+        "three-pages", lambda n: [*(marked(n) if n in (100, 101, 103) else []), *body]
+    ) == {n: {str(n)} for n in (100, 101, 102, 103)}
+
+    # A number that leads its label and stays two behind the page teaches the same way.
+    def behind(n: int) -> list[PdfRun]:
+        return [header, MarkedLines((label(n - 2, leading=True),)), *body]
+
+    shifted: dict[int, list[PdfRun]] = {
+        sparse: [header, MarkedLines((label(sparse - 2, leading=True),)), caption]
+    }
+    assert numbers("offset", behind, shifted) == {n: {str(n - 2)} for n in (102, 103, 104)}
+    # Only the label's own line leaves the page's anchors, not the rest of its instance.
+    beside = MarkedLines((label(sparse), "Berth 615"))
+    assert numbers("instance", changed={sparse: [header, beside, caption]}) == learned
+    # The same number in the page's body stays a body anchor.
+    numbered: list[PdfRun] = [*marked(sparse), f"Figure 3: Station {sparse} near the berth"]
+    without = {n: p for n, p in learned.items() if n != sparse}
+    assert numbers("caption-number", changed={sparse: numbered}) == without
+    # A page proves a line only at the edge, rank and side, and with the page offset, of the line
+    # the full pages taught.
+    unlike_sparse: dict[str, list[PdfRun]] = {
+        "rank": [MarkedLines((label(sparse),)), header, caption],
+        "edge": [header, caption, "Basin survey notes", MarkedLines((label(sparse),)), "Closing"],
+        "side": [header, MarkedLines((label(sparse, leading=True),)), caption],
+        "page-offset": [header, MarkedLines((label(sparse + 1),)), caption],
+        "label": [header, MarkedLines((f"Berth Survey Office {sparse}",)), caption],
+    }
+    for case, lines in unlike_sparse.items():
+        assert numbers(case, changed={sparse: lines}) == without, case
+
+    # A line teaches only at the edge where it is an ordinary edge line: second from the foot of
+    # a five-line page, it teaches nothing about the fourth line from the top of a longer one.
+    def footed(n: int) -> list[PdfRun]:
+        return [header, *body[:2], MarkedLines((label(n),)), "Closing"]
+
+    longer: dict[int, list[PdfRun]] = {
+        sparse: [header, *body[:2], MarkedLines((label(sparse),)), *body]
+    }
+    assert numbers("other-edge", footed, longer) == without
+    # Unmarked, numbered or filename-holding labels, a number that does not follow the page,
+    # labels on too few full pages, labels that only short pages print, and measurements, whose
+    # value stays a required anchor, prove nothing.
+    unlike: dict[str, Callable[[int], list[PdfRun]]] = {
+        "unmarked": lambda n: [header, label(n), *body],
+        "numbered": lambda n: [header, MarkedLines((f"Port Survey Authority 2024 {n}",)), *body],
+        "named": lambda n: [header, MarkedLines((label(n), "grid_52731.tif")), *body],
+        "constant": lambda n: [*marked(sparse), *body],
+        "two-pages": lambda n: [*(marked(n) if n in (100, 101) else [header]), *body],
+        "short-pages": lambda n: [*marked(n), caption],
+        "measured": lambda n: [header, MarkedLines((f"{n} mm",)), *body],
+    }
+    # A short page's measurement stays required beside full pages measured on its edge.
+    measured: dict[int, list[PdfRun]] = {3: [header, MarkedLines(("3 mm",)), caption]}
+    assert numbers("measured-short", unlike["measured"], measured) == {}
+    for case, ordinary in unlike.items():
+        assert numbers(case, ordinary) == {}, case
+
+
 def range_runs(
     left: str = "Read the Plan 2024", right: str = "2033 for detail."
 ) -> list[TaggedRun]:

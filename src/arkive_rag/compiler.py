@@ -772,19 +772,28 @@ def _filename_lines(text: str) -> set[int]:
     }
 
 
+def _ranked_edge_lines(lines: Sequence[str], depth: int) -> list[tuple[int, EdgePosition, int]]:
+    """The index, edge and rank from that edge of each of the first and last `depth` non-blank
+    `lines`. On a page of fewer than `2 * depth` non-blank lines a line can hold a rank at both
+    edges."""
+    nonblank = [i for i, line in enumerate(lines) if line.strip()]
+    ranked: list[tuple[int, EdgePosition, int]] = [
+        (i, "bottom", rank) for rank, i in enumerate(nonblank[::-1][:depth])
+    ]
+    ranked += [(i, "top", rank) for rank, i in enumerate(nonblank[:depth])]
+    return ranked
+
+
 def _running_counter_lines(
     lines: Sequence[str], filename_lines: set[int], page_index: int, depth: int
 ) -> set[tuple[int, str]]:
-    """The index and running-counter key of each of a page's first and last `depth` non-blank
-    `lines` that holds one labelled page counter (`_PAGE_COUNTER`) with its number at most its
-    total and is not in `filename_lines` (`_filename_lines`): `counter-<edge> NUL <rank from
-    that edge> NUL <line before the number> NUL <line after it> NUL <page index - number>`.
-    On a page of fewer than `2 * depth` non-blank lines a line can hold a rank at both edges."""
-    nonblank = [i for i, line in enumerate(lines) if line.strip()]
-    ranked = [(i, "bottom", rank) for rank, i in enumerate(nonblank[::-1][:depth])]
-    ranked += [(i, "top", rank) for rank, i in enumerate(nonblank[:depth])]
+    """The index and running-counter key of each of a page's ranked edge lines
+    (`_ranked_edge_lines`) that holds one labelled page counter (`_PAGE_COUNTER`) with its
+    number at most its total and is not in `filename_lines` (`_filename_lines`): `counter-<edge>
+    NUL <rank from that edge> NUL <line before the number> NUL <line after it> NUL <page index -
+    number>`."""
     keys: set[tuple[int, str]] = set()
-    for i, position, rank in ranked:
+    for i, position, rank in _ranked_edge_lines(lines, depth):
         line = " ".join(lines[i].lower().split())
         counter = _PAGE_COUNTER.search(line)
         if (
@@ -1633,6 +1642,42 @@ def _count_form(
     return key, date, headings, frozenset(fidelity_anchors(rest)[1])
 
 
+# A labelled page number's key: its edge and rank from that edge, whether the number leads its
+# line, the label, and the page index minus the number.
+_LabelKey = tuple[EdgePosition, int, bool, str, int]
+
+
+def _labelled_page_numbers(
+    lines: Sequence[tuple[str, int | None]], page_index: int, page_count: int
+) -> set[tuple[int, _LabelKey, bool]]:
+    """Each ranked edge line of a page (`_ranked_edge_lines`, EDGE_LINES deep) that one marked
+    instance wholly holds and that reads as a label of words of letters only and a page number
+    from 1 to `page_count` before or after it: its index, its key, and whether it may teach that
+    key, as only a line at that edge of the page's ordinary edges (`_edge_positions`) may.
+
+    The line must hold no number anchor but its number, even as a short value
+    (`fidelity_anchors` of the line with the number `1`), so a measurement such as `3 mm` or
+    `120 mm` is never a page number and no other required value leaves the page."""
+    texts = [line for line, _ in lines]
+    edges = _edge_positions(texts)
+    found: set[tuple[int, _LabelKey, bool]] = set()
+    for k, position, rank in _ranked_edge_lines(texts, EDGE_LINES):
+        match = _EDGE_PAGE_NUMBER.fullmatch(" ".join(texts[k].lower().split()))
+        if lines[k][1] is None or match is None:
+            continue
+        leading = match[1] is not None
+        number, label = (match[1], match[2]) if leading else (match[4], match[3])
+        short = f"1 {label}" if leading else f"{label} 1"
+        if (
+            all(word.isalpha() for word in label.split())
+            and not fidelity_anchors(short)[1]
+            and 1 <= int(number) <= page_count
+        ):
+            key = (position, rank, leading, label, page_index - int(number))
+            found.add((k, key, position in edges.get(k, set())))
+    return found
+
+
 def native_page_evidence(pdf_bytes: bytes, page_texts: Sequence[str]) -> list[NativePageEvidence]:
     """For each page of a PDF whose native texts are `page_texts`, its typographic ranges
     (`_typographic_ranges`), its split number (`_split_number`) and the number anchors it holds
@@ -1650,8 +1695,12 @@ def native_page_evidence(pdf_bytes: bytes, page_texts: Sequence[str]) -> list[Na
     instances wholly hold and of no other line, each read unchanged, so a value on a line that
     mixes them with body text, or with another instance, stays. An unmarked folio that both
     neighbouring pages corroborate (`_folio_lines`) is running pagination too, on the same
-    terms. A page whose text differs from `page_texts` or cannot be mapped to its marks
-    (`_marked_page`) has no ranges, split number or pagination, and corroborates no neighbour.
+    terms, and so is a marked line that is a labelled page number (`_labelled_page_numbers`)
+    whose key stands inside the ordinary edges of at least RUNNING_COUNT_PAGES pages: that line
+    alone, not the rest of its instance, and on any page that holds the key at the same rank,
+    a page too short for that rank to be an ordinary edge included. A page whose text differs
+    from `page_texts` or cannot be mapped to its marks (`_marked_page`) has no ranges, split
+    number or pagination, and corroborates no neighbour.
     """
     with _PDFIUM_LOCK:
         document = _open_pdf(pdf_bytes)
@@ -1659,6 +1708,8 @@ def native_page_evidence(pdf_bytes: bytes, page_texts: Sequence[str]) -> list[Na
     page_counts: list[dict[int, set[tuple[int, int]]]] = []
     page_led: list[list[tuple[int, _CountForm]]] = []
     pages_per_form: Counter[_CountForm] = Counter()
+    page_labels: list[set[tuple[int, _LabelKey, bool]]] = []
+    pages_per_label: Counter[_LabelKey] = Counter()
     folios: list[_Folio | None] = []
     page_ranges: list[tuple[TypographicRange, ...]] = []
     page_splits: list[SplitNumber | None] = []
@@ -1705,15 +1756,20 @@ def native_page_evidence(pdf_bytes: bytes, page_texts: Sequence[str]) -> list[Na
             page_counts.append(counts)
             pages_per_form.update(forms)
             page_led.append(led)
+            labels = _labelled_page_numbers(lines, index, len(page_texts))
+            page_labels.append(labels)
+            pages_per_label.update({key for _, key, teaches in labels if teaches})
             folios.append(folio)
     pages_per_count = Counter(c for counts in page_counts for c in set().union(*counts.values()))
     running = {c for c, n in pages_per_count.items() if n >= RUNNING_COUNT_PAGES}
     running_forms = {f for f, n in pages_per_form.items() if n >= RUNNING_COUNT_PAGES}
+    running_labels = {k for k, n in pages_per_label.items() if n >= RUNNING_COUNT_PAGES}
     evidence: list[NativePageEvidence] = []
-    for lines, counts, led, folio_line, ranges, split in zip(
+    for lines, counts, led, labels, folio_line, ranges, split in zip(
         page_lines,
         page_counts,
         page_led,
+        page_labels,
         _folio_lines(folios),
         page_ranges,
         page_splits,
@@ -1721,7 +1777,8 @@ def native_page_evidence(pdf_bytes: bytes, page_texts: Sequence[str]) -> list[Na
     ):
         proven = {scope for scope, keys in counts.items() if keys & running}
         proven |= {scope for scope, form in led if form in running_forms}
-        held = [owner in proven or k == folio_line for k, (_, owner) in enumerate(lines)]
+        numbered = {k for k, key, _ in labels if key in running_labels} | {folio_line}
+        held = [owner in proven or k in numbered for k, (_, owner) in enumerate(lines)]
         inside = "\n".join(line if h else "" for (line, _), h in zip(lines, held, strict=True))
         outside = "\n".join("" if h else line for (line, _), h in zip(lines, held, strict=True))
         pagination = (

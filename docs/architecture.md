@@ -255,6 +255,20 @@ moved. Each PDF, Word and PowerPoint file follows one path:
      (`_count_form`): the same count and issue date, the same first two lines
      read space-normalized, and the same number anchors on every other line of
      the instance. A led count never counts toward those three pages.
+   - A held line that is a label of words of letters only and a page number
+     from 1 to the page count, before or after it (`Survey Authority 109`,
+     `110 Survey Authority`), takes part on its own, without the rest of its
+     instance (`_labelled_page_numbers`). The line may hold no number anchor
+     but its number, even with that number read as `1`, so a measurement
+     (`3 mm`, `120 mm`) is never a page number. Its key is its edge and rank
+     from that edge among the four outer non-blank lines, the side its number
+     stands on, the label, and the page minus the number. The key must stand
+     on at least three pages (`RUNNING_COUNT_PAGES`), each time at that edge
+     of the page's ordinary edges (`_edge_positions`), which a short page
+     halves as text-only furniture does.
+     A page too short for that rank to be an ordinary edge cannot teach the
+     key, but its line at the same rank takes part once three other pages
+     have.
    - A number is exempt when it is an anchor of the lines those instances
      hold and of no other line of the page. The other lines are read
      unchanged, so a value on a line that mixes marked and unmarked text, or
