@@ -27,7 +27,7 @@ import re
 import threading
 import zlib
 from collections import Counter
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field, replace
 from typing import Any, ClassVar, Self
@@ -87,6 +87,13 @@ MAX_TERM_KIND_CHARS = 80
 # `OCCURRENCE_CHARS` long, however long the matched alias is.
 OCCURRENCE_RADIUS = 120
 OCCURRENCE_CHARS = 360
+# A glossary citation rejection that has to point at citable sections names at most this many,
+# each with a snippet of this length that starts this many characters before the form.
+MAX_REPAIR_SITES = 3
+REPAIR_SNIPPET_RADIUS = 60
+REPAIR_SNIPPET_CHARS = 160
+# The forms of other given terms that such a rejection forbids as aliases by name.
+MAX_BORROWED = 3
 # A support check sends at most this many characters of evidence per request. Longer evidence
 # is judged in windows, a section too long for one window is split into overlapping parts, and
 # each predicate takes its highest probability over the windows: no cited text is cut.
@@ -189,6 +196,13 @@ _CITATION = re.compile(r"\[(doc_[0-9a-f]{10}):(\1_sec_\d+)\]")
 _DOCUMENT_ID = re.compile(r"doc_[0-9a-f]{10}")
 _WHITESPACE = re.compile(r"\s+")
 _NAME_WORD = re.compile(r"[^\W\d_]{2,}")
+# A whole superscript number followed by no letter or digit (`word` + superscript 3 + `fold`
+# ends no word), and a line that starts with a superscript number and text: a footnote
+# reference candidate and a footnote. `footnoted_prefixes` also requires three letters before
+# the reference, so a unit's power (`km` squared) or a formula (`CO` + subscript 2) is none.
+_SUPERSCRIPT_DIGITS = "\u2070\u00b9\u00b2\u00b3\u2074-\u2079"
+_FOOTNOTE_REFERENCE = re.compile(rf"(?<![{_SUPERSCRIPT_DIGITS}])[{_SUPERSCRIPT_DIGITS}]+(?!\w)")
+_FOOTNOTE = re.compile(rf"(?m)^[ \t]*([{_SUPERSCRIPT_DIGITS}]+)[ \t]+\S")
 
 
 # Validate and retry.
@@ -338,6 +352,9 @@ class CorpusView:
     citable_order: Mapping[str, int] = field(init=False)
     sections: Mapping[str, tuple[CorpusDocument, ReadSection]] = field(init=False)
     folded_sections: Mapping[str, str] = field(init=False)
+    # For each section with a footnote reference pinned to a rendered page, the folded text
+    # before each such reference (see `footnoted_prefixes`).
+    footnoted: Mapping[str, tuple[str, ...]] = field(init=False)
 
     def __post_init__(self) -> None:
         citable = tuple(d for d in self.documents if d.is_citable)
@@ -347,6 +364,7 @@ class CorpusView:
         object.__setattr__(self, "sections", sections)
         folded = {sid: fold_for_quote(self.markdown(sid)) for sid in sections}
         object.__setattr__(self, "folded_sections", folded)
+        object.__setattr__(self, "footnoted", footnoted_prefixes(sections))
 
     def section_order(self, section_id: str) -> tuple[int, int]:
         """A citable section's position: its document's path order, then its ordinal."""
@@ -365,6 +383,15 @@ class CorpusView:
 
     def heading(self, section_id: str) -> str:
         return self.sections[section_id][1].heading_path
+
+    def term_match(self, section_id: str, form: str) -> re.Match[str] | None:
+        """The first whole-word occurrence of the folded `form` in a citable section, or the
+        form ending right before a footnote reference (`clay` + superscript 5 holds `clay`)."""
+        found = _find_form(self.folded_sections[section_id], form)
+        if found is None and section_id in self.footnoted:
+            ending = re.compile(rf"(?<!\w){re.escape(form)}$")
+            found = next(filter(None, map(ending.search, self.footnoted[section_id])), None)
+        return found
 
     def folders(self) -> tuple[str, ...]:
         """Every folder that holds a document, curator notes included, sorted."""
@@ -406,6 +433,58 @@ class CorpusView:
             else:
                 windows.append(block)
         return tuple(windows)
+
+
+def pinned_prose(doc: CorpusDocument, section: ReadSection) -> list[tuple[int, str]]:
+    """The prose pieces of a section that each lie on one rendered page of their document, with
+    that page; only those found verbatim in the section's text. A document read without pages
+    (Markdown, HTML, workbooks) has none, and neither has a piece spanning pages or a table
+    piece, whose header rows may repeat another page's."""
+    rendered = {page.page_number for page in doc.reading.pages}
+    return [
+        (piece.page_start, piece.content)
+        for piece in section.pieces
+        if piece.kind == "prose"
+        and piece.page_start == piece.page_end
+        and piece.page_start in rendered
+        and piece.content in section.markdown
+    ]
+
+
+def footnoted_prefixes(
+    sections: Mapping[str, tuple[CorpusDocument, ReadSection]],
+) -> dict[str, tuple[str, ...]]:
+    """For each section, the folded text of a pinned prose piece (`pinned_prose`) before each
+    footnote reference in it: a superscript number after three letters whose footnote starts a
+    line of a pinned prose piece of the same document on the same page.
+
+    Each piece is read on its own, so no reference or form spans two pieces. Text without such
+    a pin gives no evidence, even where a reader could tell its page. A reference cannot be
+    told apart from another superscript of the same number on its page. A section without such
+    a reference has no entry."""
+    pinned = {sid: pinned_prose(doc, section) for sid, (doc, section) in sections.items()}
+    footnotes = {
+        (doc.doc_id, page, note[1])
+        for sid, (doc, _) in sections.items()
+        for page, text in pinned[sid]
+        for note in _FOOTNOTE.finditer(text)
+    }
+    noted = {doc_id for doc_id, _, _ in footnotes}
+    prefixes: dict[str, tuple[str, ...]] = {}
+    for sid, (doc, _) in sections.items():
+        if doc.doc_id not in noted:
+            continue
+        found = tuple(
+            fold_for_quote(text[: reference.start()])
+            for page, text in pinned[sid]
+            for reference in _FOOTNOTE_REFERENCE.finditer(text)
+            if reference.start() >= 3
+            and text[reference.start() - 3 : reference.start()].isalpha()
+            and (doc.doc_id, page, reference[0]) in footnotes
+        )
+        if found:
+            prefixes[sid] = found
+    return prefixes
 
 
 def judge_support(
@@ -1957,6 +2036,78 @@ def glossary_batches(clusters: Sequence[TermCluster]) -> list[tuple[TermCluster,
     return [tuple(b) for b in batches]
 
 
+def term_sites(forms: Collection[str], view: CorpusView) -> list[tuple[str, str, str]]:
+    """The first `MAX_REPAIR_SITES` citable sections holding one of `forms`, in path order,
+    each with the form it holds and an excerpt of folded text around it."""
+    ordered = sorted(forms)
+    sites: list[tuple[str, str, str]] = []
+    for sid in view.sections if ordered else ():
+        match = next(filter(None, (view.term_match(sid, f) for f in ordered)), None)
+        if match is not None:
+            start = max(0, match.start() - REPAIR_SNIPPET_RADIUS)
+            # Folded text is already one line.
+            excerpt = match.string[start : start + REPAIR_SNIPPET_CHARS].strip()
+            sites.append((sid, match[0], excerpt))
+            if len(sites) == MAX_REPAIR_SITES:
+                break
+    return sites
+
+
+def missing_term_rejection(
+    term: str,
+    forms: frozenset[str],
+    citation: str,
+    clusters: Sequence[TermCluster],
+    owner: int,
+    view: CorpusView,
+) -> str:
+    """The rejection of an entry's citation of a section holding none of its `forms`.
+
+    It names citable sections in two dead ends: the term's quote in the cited section uses a
+    form of another given term, which the entry must not publish as an alias, or no section
+    the prompt showed for the term holds it (an observation's quote need not name its term).
+    The sections hold a form the entry publishes, else an owned alias it would publish.
+    Otherwise the writer can find a citable section or the form used in the prompt."""
+    head = f"{citation} contains neither {term!r} nor an alias the entry gives"
+    generic = f"{head}; cite sections where the term occurs, or add the form used there as an alias"
+    cluster = clusters[owner]
+    quotes = [fold_for_quote(q.text) for q in cluster.quotes if q.section_id == citation]
+    borrowed = [
+        (form, other.term)
+        for index, other in enumerate(clusters)
+        if index != owner
+        for form in sorted(other.forms)
+        if any(_find_form(quote, form) for quote in quotes)
+    ]
+    shown = {q.section_id for q in cluster.quotes} | {o.section_id for o in cluster.occurrences}
+    if not borrowed and any(view.term_match(s, f) for s in shown for f in cluster.forms):
+        return generic
+    sites = term_sites(forms, view)
+    published = bool(sites)
+    if not published:
+        sites = term_sites(cluster.forms - forms, view)
+    if not borrowed and not sites:
+        return generic
+    parts = [head]
+    if sites:
+        listed = "; ".join(
+            f"{sid}{'' if published else f' after publishing the alias {form!r}'}"
+            f' (excerpt: "{excerpt}")'
+            for sid, form, excerpt in sites
+        )
+        parts.append(f"cite where it occurs instead: {listed}")
+        parts.append("keep the definition null unless the cited sections establish it")
+    if borrowed:
+        named = ", ".join(f"{f!r} (the given term {t!r})" for f, t in borrowed[:MAX_BORROWED])
+        more = len(borrowed) - MAX_BORROWED
+        parts.append(
+            f"never publish {named}{f' or {more} more' if more > 0 else ''} as an alias of {term!r}"
+        )
+    if not sites:
+        parts.append("cite sections where the term occurs, or add a form of this term as an alias")
+    return "; ".join(parts)
+
+
 def check_glossary(
     draft: GlossaryDraft, clusters: Sequence[TermCluster], view: CorpusView
 ) -> Checked[list[GlossaryEntry]]:
@@ -1987,11 +2138,11 @@ def check_glossary(
             for citation in sense.citations:
                 if citation not in view.sections:
                     rejections.append(f"{entry.term!r}: {citation!r} is not a citable section ID")
-                elif not any(_find_form(view.folded_sections[citation], f) for f in forms):
+                elif not any(view.term_match(citation, f) for f in forms):
                     rejections.append(
-                        f"{citation} contains neither {entry.term!r} nor an alias the entry"
-                        " gives; cite sections where the term occurs, or add the form used"
-                        " there as an alias"
+                        missing_term_rejection(
+                            entry.term, frozenset(forms), citation, clusters, owners[0], view
+                        )
                     )
         if len(rejections) == problems:
             accepted.append((entry, aliases))

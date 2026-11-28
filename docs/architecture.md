@@ -739,8 +739,33 @@ note verbatim. No step caps how many deliverable types a corpus has.
    citations. Conflicting meanings are separate senses. Validation requires
    one entry per term given, at least one sense and one citation per sense,
    citations that resolve to citable sections, and the entry's own term or
-   one of the aliases it publishes in every cited section; an entry's aliases
-   are stripped, one per folded form and sorted. Then `check_definitions`
+   one of the aliases it publishes, as whole words, in every cited section; an
+   entry's aliases are stripped, one per folded form and sorted. A form also
+   occurs where it ends right before a footnote reference (`clay` plus
+   superscript 5 holds `clay`). That needs a document read from rendered
+   pages (PDF, Word, PowerPoint) and a prose piece (`ChunkPiece`) that lies
+   on one rendered page and is found verbatim in its section. In that piece
+   the superscript number follows three letters and no letter or digit
+   follows it, and a prose piece of the same document on the same page has a
+   line that starts with that number. Each piece is read on its own, so a
+   form never spans two pieces. Markdown, HTML and workbooks, whose page 1 is
+   not a physical page, table pieces, whose header rows may be copied from
+   another page, and pieces spanning pages give no such evidence. A term
+   footnoted only there is not matched, even where a reader could tell the
+   page, and is cited where it occurs as a whole word, through an alias, or
+   repaired as before. So `km` plus superscript 2 never holds `km`, `CO` plus
+   subscript 2 is no word of letters, and plain digits are never references.
+   Two notes numbered alike on one page cannot be told apart. The occurrence
+   snippets in the request still use plain whole-word matches. A rejected
+   citation normally tells the writer to cite where the term occurs or to
+   publish the form used there as an alias. In two cases it instead names up
+   to three sections where the entry may cite the term, each with a
+   160-character excerpt: when the term's quote in the cited section uses a
+   form of another given term (checked quote by quote), or when no section
+   the request showed for the term holds it. The named sections hold a form
+   the entry publishes, or else an alias of the term that the rejection says
+   to publish. Every form of another given term is forbidden as an alias, and
+   the rejection names at most three of them. Then `check_definitions`
    asks the Decisions API whether the cited sections establish each
    definition; below 0.5 or refused, the definition becomes `null` and is
    counted. `unsupported_definitions` counts proposed definitions demoted by

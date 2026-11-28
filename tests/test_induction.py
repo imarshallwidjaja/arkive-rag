@@ -12,10 +12,11 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from PIL import Image
 from pydantic import BaseModel
 
 from arkive_rag import induction
-from arkive_rag.compiler import compile_corpus
+from arkive_rag.compiler import compile_corpus, encode_page_image
 from arkive_rag.induction import (
     EVIDENCE_WINDOW_CHARS,
     FEEDBACK_BATCH_CHARS,
@@ -47,6 +48,8 @@ from arkive_rag.llm import StructuredRequest
 from arkive_rag.models import (
     ArkiveError,
     CanonicalTypeDraft,
+    ChunkKind,
+    ChunkPiece,
     CompiledCorpus,
     CorpusDocument,
     CuratorNote,
@@ -61,6 +64,7 @@ from arkive_rag.models import (
     FeedbackLessonDraft,
     FeedbackLessonsDraft,
     GlossaryDraft,
+    GlossaryEntry,
     GlossaryEntryDraft,
     LocatedAttribute,
     ObservationCard,
@@ -68,6 +72,7 @@ from arkive_rag.models import (
     ProposedVersionFamily,
     ReadSection,
     RejectedOutputError,
+    RenderedPage,
     SenseDraft,
     TermObservation,
     TypeCanonicalisationDraft,
@@ -1784,6 +1789,310 @@ def test_every_glossary_citation_must_contain_a_form_the_entry_publishes(tmp_pat
     assert [(e.term, e.aliases) for e in corpus.glossary] == [
         ("Lowest astronomical tide", ("LAT",))
     ]
+
+
+def saline_crust(aliases: tuple[str, ...] = ()) -> TermObservation:
+    """ "saline crust", observed with the footnote that explains it as its defining quote; the
+    footnote is in section 2 and does not name the term."""
+    return TermObservation(
+        term="saline crust",
+        kind="concept",
+        aliases=aliases,
+        quote="Having a high concentration of salt.",
+        defines=True,
+        section_ordinal=2,
+    )
+
+
+PAGE_IMAGE = encode_page_image(Image.new("RGB", (8, 8), "white"))
+
+
+def pinned_reading(
+    sections: Sequence[Sequence[tuple[str, int, int] | tuple[str, int, int, ChunkKind]]],
+    terms: Sequence[TermObservation],
+    *,
+    paged: bool = True,
+) -> DocumentReading:
+    """A reading whose sections are made of pieces (prose unless a kind is given), each with
+    its own page span: a PDF with a rendered page per page number its pieces reach, or, unless
+    `paged`, a Markdown reading without pages."""
+    doc = reading(["\n\n".join(text for text, *_ in pieces) for pieces in sections], terms)
+    shaped = [[(*p, "prose")[:4] for p in pieces] for pieces in sections]
+    numbers = sorted({n for pieces in shaped for _, a, b, _ in pieces for n in range(a, b + 1)})
+    pages = tuple(
+        RenderedPage(
+            page_number=n,
+            native_text="\n".join(t for ps in shaped for t, a, b, _ in ps if a <= n <= b),
+            webp_bytes=PAGE_IMAGE,
+            visual_summary="",
+        )
+        for n in numbers
+    )
+    return doc.model_copy(
+        update={
+            "format": "pdf" if paged else "md",
+            "pages": pages if paged else (),
+            "sections": tuple(
+                section.model_copy(
+                    update={
+                        "page_start": min(a for _, a, _, _ in pieces),
+                        "page_end": max(b for _, _, b, _ in pieces),
+                        "pieces": tuple(
+                            ChunkPiece(kind=kind, content=text, page_start=a, page_end=b)
+                            for text, a, b, kind in pieces
+                        ),
+                    }
+                )
+                for section, pieces in zip(doc.sections, shaped, strict=True)
+            ),
+        }
+    )
+
+
+def footnoted_report(
+    use: str,
+    footnote: str = "\u2075",
+    use_pages: tuple[int, int] = (2, 2),
+    term: TermObservation | None = None,
+    *,
+    paged: bool = True,
+) -> DocumentReading:
+    """Section 1 (pages 1 to 2 at least) uses the term in a piece on `use_pages`; section 2
+    (pages 2 to 3) starts with a piece on page 2 holding footnote `footnote`."""
+    return pinned_reading(
+        [
+            [
+                ("## Soils\n\nThe plain is flat.", 1, 1),
+                (f"Its soils carry {use}, gravel and sand.", *use_pages),
+                ("Dunes edge the plain.", 2, 2),
+            ],
+            [
+                (
+                    f"## Hydrology\n\nWater pools after rain.\n\n{footnote} Having a high"
+                    " concentration of salt.",
+                    2,
+                    2,
+                ),
+                ("Floods recede by autumn.", 3, 3),
+            ],
+        ],
+        [term or saline_crust()],
+        paged=paged,
+    )
+
+
+def check_citations(
+    view: CorpusView, term: str, *citations: str, aliases: Sequence[str] = ()
+) -> Checked[list[GlossaryEntry]]:
+    return induction.check_glossary(
+        glossary_draft(term, [list(citations)], aliases), term_clusters(view), view
+    )
+
+
+def test_a_term_with_a_footnote_reference_is_cited_where_it_is_used_not_at_its_footnote() -> None:
+    # The use and its footnote are in different sections, each in a prose piece on page 2.
+    view = view_of(("p1/report.pdf", footnoted_report("a saline crust\u2075")))
+    use, footnote = sec("p1/report.pdf", 1), sec("p1/report.pdf", 2)
+    (cluster,) = term_clusters(view)
+    assert [q.section_id for q in cluster.quotes] == [footnote]
+
+    # The footnote alone, or beside the use, is no citation of the term; the rejection points
+    # at the use instead of inviting an alias of the footnote's words.
+    (rejection,) = check_citations(view, "saline crust", footnote).rejections
+    assert f"cite where it occurs instead: {use} (excerpt:" in rejection
+    assert "keep the definition null unless the cited sections establish it" in rejection
+    assert "add the form used there as an alias" not in rejection
+    assert check_citations(view, "saline crust", use, footnote).rejections
+    used = check_citations(view, "saline crust", use)
+    assert used.rejections == ()
+    assert used.result is not None
+    ((sense,),) = [e.senses for e in used.result]
+    assert (sense.definition, sense.citations) == (None, (use,))
+
+
+def test_a_repair_names_the_owned_alias_an_entry_must_publish_to_cite_a_section() -> None:
+    term = saline_crust(aliases=("salt crust",))
+    view = view_of(("p1/report.pdf", footnoted_report("a salt crust\u2075", term=term)))
+    use, footnote = sec("p1/report.pdf", 1), sec("p1/report.pdf", 2)
+
+    (rejection,) = check_citations(view, "saline crust", footnote).rejections
+    assert f"{use} after publishing the alias 'salt crust' (excerpt:" in rejection
+    assert check_citations(view, "saline crust", use).rejections
+    assert check_citations(view, "saline crust", use, aliases=["salt crust"]).rejections == ()
+
+
+@pytest.mark.parametrize(
+    ("form", "use", "footnote", "use_pages", "occurs"),
+    [
+        ("saline crust", "a saline crust\u2075", "\u2075", (2, 2), True),
+        # The reference must end the word: a letter or digit after it joins it to the word.
+        ("saline crust", "a saline crust\u2075fold", "\u2075", (2, 2), False),
+        ("saline crust", "a saline crust\u20751", "\u2075", (2, 2), False),
+        # A unit's power, a formula, a subscript and plain digits are not footnote references.
+        ("km", "a km\u00b2 plain", "\u00b2", (2, 2), False),
+        ("co2", "a rich CO\u2082\u2075 plain", "\u2075", (2, 2), False),
+        ("co", "a CO\u2082 rich plain", "\u2082", (2, 2), False),
+        ("pm", "a PM10 dusty plain", "10", (2, 2), False),
+        # A reference whose footnote number differs.
+        ("saline crust", "a saline crust\u2074", "\u2075", (2, 2), False),
+        # The use is on page 1 and its footnote on page 2, though both sections span page 2.
+        ("saline crust", "a saline crust\u2075", "\u2075", (1, 1), False),
+        # The same number on page 3, where no footnote is.
+        ("saline crust", "a saline crust\u2075", "\u2075", (3, 3), False),
+        # A piece across two pages gives no page to bind the reference to.
+        ("saline crust", "a saline crust\u2075", "\u2075", (2, 3), False),
+    ],
+)
+def test_only_a_superscript_with_its_footnote_on_the_same_page_ends_a_word(
+    form: str, use: str, footnote: str, use_pages: tuple[int, int], occurs: bool
+) -> None:
+    view = view_of(("p1/report.pdf", footnoted_report(use, footnote, use_pages)))
+    assert (view.term_match(sec("p1/report.pdf", 1), form) is not None) is occurs
+
+
+def test_a_reading_without_rendered_pages_proves_no_footnote_reference() -> None:
+    # The same text read without pages (its page 1 is no physical page) proves no reference.
+    pageless = footnoted_report("a saline crust\u2075", paged=False)
+    assert view_of(("p1/report.md", pageless)).term_match(sec("p1/report.md", 1), "crust") is None
+
+
+def test_a_form_split_across_two_prose_pieces_on_one_page_is_no_form() -> None:
+    # The section is on that one page, but its pieces are read one by one.
+    split = pinned_reading(
+        [[("A saline", 2, 2), ("crust\u2075 forms.", 2, 2), ("\u2075 Salt-rich.", 2, 2)]], []
+    )
+    view = view_of(("p1/split.pdf", split))
+    assert view.term_match(sec("p1/split.pdf", 1), "crust") is not None
+    assert view.term_match(sec("p1/split.pdf", 1), "saline crust") is None
+
+
+def test_a_table_piece_neither_holds_a_footnote_reference_nor_supplies_a_footnote() -> None:
+    # A table piece's header rows may be copied from another page.
+    tabled = pinned_reading(
+        [
+            [
+                ("Amount\u00b9 | Cost\n--- | ---\n\u00b2 Net | 5", 2, 2, "table"),
+                ("The grand total\u00b9 rose.\n\n\u00b9 In dollars.", 2, 2),
+                ("The unit price\u00b2 fell.", 2, 2),
+            ]
+        ],
+        [],
+    )
+    view = view_of(("p1/tabled.pdf", tabled))
+    assert view.term_match(sec("p1/tabled.pdf", 1), "grand total") is not None
+    assert view.term_match(sec("p1/tabled.pdf", 1), "amount") is None
+    assert view.term_match(sec("p1/tabled.pdf", 1), "unit price") is None
+
+
+def test_a_piece_missing_from_its_section_text_proves_no_footnote_reference() -> None:
+    doc = pinned_reading([[("A salt pan\u2075.\n\n\u2075 Salt-rich.", 2, 2)]], [])
+    (section,) = doc.sections
+    moved = doc.model_copy(
+        update={"sections": (section.model_copy(update={"markdown": "Mud flats."}),)}
+    )
+    assert view_of(("p1/m.pdf", moved)).term_match(sec("p1/m.pdf", 1), "salt pan") is None
+    assert view_of(("p1/m.pdf", doc)).term_match(sec("p1/m.pdf", 1), "salt pan") is not None
+
+
+def test_a_footnote_binds_only_references_of_its_own_document_and_page() -> None:
+    # The other document holds the same number on the same page, with no footnote of its own.
+    view = view_of(
+        ("p1/a.pdf", pinned_reading([[("The plain carries a saline crust\u2075.", 1, 1)]], [])),
+        (
+            "p2/b.pdf",
+            pinned_reading([[("Its saline crust\u2075.\n\n\u2075 Salt-rich.", 1, 1)]], []),
+        ),
+    )
+    assert view.term_match(sec("p1/a.pdf", 1), "saline crust") is None
+    assert view.term_match(sec("p2/b.pdf", 1), "saline crust") is not None
+    # Only the copy on the footnote's page is a reference.
+    two_copies = pinned_reading(
+        [
+            [
+                ("A saline crust\u2075 forms.\n\n\u2075 Salt-rich.", 4, 4),
+                ("The salt pan\u2075.", 5, 5),
+            ]
+        ],
+        [],
+    )
+    view = view_of(("p1/c.pdf", two_copies))
+    assert view.term_match(sec("p1/c.pdf", 1), "saline crust") is not None
+    assert view.term_match(sec("p1/c.pdf", 1), "salt pan") is None
+
+
+def test_a_citation_of_a_quote_using_another_terms_form_names_both_terms_citable_sections() -> None:
+    def observed(term: str, aliases: tuple[str, ...], quote: str, n: int) -> TermObservation:
+        return TermObservation(
+            term=term, kind="acronym", aliases=aliases, quote=quote, defines=True, section_ordinal=n
+        )
+
+    sections = [
+        "A tidal outfall channel (TOC) drains the flat.",
+        "Each TOC is inspected yearly.",
+        "Both TOCs silt up in winter.",
+        "The two tidal outfall channels (TOCs) were dredged.",
+        "One TOC feeds the two TOCs downstream.",
+        "Grazing leaves bare salt in places, and marsh birds return in spring.",
+        "A salt marsh floods daily.",
+    ]
+    terms = [
+        observed("TOC", ("tidal outfall channel",), sections[0], 1),
+        # The model quoted the plural for the singular term.
+        observed("TOC", (), sections[2], 3),
+        # Two quotes in one section that end and start with the words of another given term.
+        observed("TOC", (), "Grazing leaves bare salt", 6),
+        observed("TOC", (), "marsh birds return in spring", 6),
+        observed("TOCs", ("tidal outfall channels",), sections[3], 4),
+        observed("salt marsh", (), sections[6], 7),
+    ]
+    view = view_of(("p1/survey.md", reading(sections, terms)))
+    clusters = term_clusters(view)
+    assert [c.term for c in clusters] == ["salt marsh", "TOC", "TOCs"]
+    at = [sec("p1/survey.md", n) for n in range(8)]
+
+    def draft(toc_aliases: list[str], toc_citations: list[int]) -> GlossaryDraft:
+        def entry(term: str, aliases: list[str], cited: list[int]) -> GlossaryEntryDraft:
+            return GlossaryEntryDraft(
+                term=term,
+                kind="acronym",
+                aliases=aliases,
+                senses=[SenseDraft(definition=None, citations=[at[n] for n in cited])],
+            )
+
+        return GlossaryDraft(
+            entries=[
+                entry("salt marsh", [], [7]),
+                entry("TOC", toc_aliases, toc_citations),
+                entry("TOCs", ["tidal outfall channels"], [3, 4, 5]),
+            ]
+        )
+
+    first = induction.check_glossary(draft(["tidal outfall channel"], [1, 3]), clusters, view)
+    (rejection,) = first.rejections
+    # The legal sections come first; the plural is forbidden as an alias, not as a citation.
+    assert rejection.startswith(f"{at[3]} contains neither 'TOC' nor an alias the entry gives;")
+    assert f"cite where it occurs instead: {at[1]} (excerpt:" in rejection
+    assert "never publish 'tocs' (the given term 'TOCs') as an alias of 'TOC'" in rejection
+    assert rejection.index("cite where it occurs instead") < rejection.index("never publish")
+    assert "add the form used there as an alias" not in rejection
+    # Quotes are read one by one: no 'salt marsh' across the two quotes of section 6.
+    (separate,) = induction.check_glossary(
+        draft(["tidal outfall channel"], [1, 6]), clusters, view
+    ).rejections
+    assert separate == (
+        f"{at[6]} contains neither 'TOC' nor an alias the entry gives; cite sections where the"
+        " term occurs, or add the form used there as an alias"
+    )
+    # Taking the other term's form as an alias still leaves a term without its entry.
+    borrowed = induction.check_glossary(
+        draft(["tidal outfall channel", "TOCs"], [1, 3]), clusters, view
+    )
+    assert "no entry for the term 'TOC'" in borrowed.rejections
+    # Section 5 names both terms, so both entries cite it.
+    repaired = induction.check_glossary(draft(["tidal outfall channel"], [1, 2, 5]), clusters, view)
+    assert repaired.rejections == ()
+    assert repaired.result is not None
+    assert [e.term for e in repaired.result] == ["salt marsh", "TOC", "TOCs"]
 
 
 def test_glossary_drafts_without_senses_or_citations_are_rejected_and_rerun(
