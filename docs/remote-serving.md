@@ -1,0 +1,149 @@
+# Serving a snapshot remotely
+
+`arkive-rag-remote` serves one snapshot over HTTPS to AI assistants on other machines. At startup it downloads the snapshot from S3-compatible object storage, checks that the file is exactly the one you pinned by its SHA-256 digest, and opens it. Only then does it start accepting connections. Every request except a health check must carry a secret bearer token.
+
+This page explains how the remote server behaves, how to deploy it on Railway from a template, and what it costs in data and money. [Building and serving a snapshot](how-it-works.md) covers the local `arkive-rag serve` command, which is unchanged.
+
+## How the remote server works
+
+1. **Configuration from the environment only.** The server reads its settings from environment variables. It never reads a `.env` file, so a stray file in the working directory cannot change what it serves or leak an OpenAI key into it.
+2. **A pinned snapshot.** You name one object in a bucket and give the SHA-256 digest of the snapshot file you uploaded. The server streams the object to a private temporary file, stops as soon as the download passes the size limit, and compares the digest before it keeps the file. A missing object, an interrupted download, a size over the limit, a different digest or a file that is not a valid snapshot stops the server with an error. It never falls back to an older copy.
+3. **Optional cache directory.** Without a cache directory, the snapshot lives in a temporary folder that disappears when the server stops, so every start downloads it again. With a cache directory, such as a mounted volume, the server hashes the cached file at every start and reuses it without contacting the bucket when the digest still matches. A cached file that fails the check is deleted and downloaded again.
+4. **Authenticated HTTP.** The assistant connects to `https://<your host>/mcp` and sends `Authorization: Bearer <token>`. A request with no token, a wrong token, two `Authorization` headers or a token in the URL gets `401 Unauthorized` before the server reads its body. The token is never accepted from the query string.
+5. **Health check.** `GET /healthz` answers `ok` without a token. It reveals nothing else, and it answers only once the snapshot is open.
+6. **Host and origin checks.** After the token check, the server accepts only requests addressed to the public host you configure. It also refuses browser requests from any other web origin, so a web page on another site cannot call it from a user's browser.
+7. **Bounded work.** The server rejects request bodies over a fixed size and refuses new requests while a fixed number are already running. A client that hits either limit receives `413` or `503` and can retry. [The architecture reference](architecture.md#remote-serving) gives the exact values.
+
+The same eleven tools are served as by `arkive-rag serve`. The server keeps no per-client session: each request stands alone, and responses are plain JSON. Because the snapshot never changes while the server runs, the server does not offer change notifications: an assistant that asks to subscribe to updates gets a standard "method not found" answer instead of a connection held open.
+
+## Data sent off the server, and cost
+
+- **Object storage.** The server downloads the snapshot at startup, or reads only the cached copy when it still matches. Railway does not charge for bucket egress; check your provider's terms if you use another one.
+- **OpenAI.** Nothing is sent unless you set `OPENAI_API_KEY` on the service. With a key, the server sends the text of each `search` query and the start of the project notes given to `prepare_draft` to OpenAI to compute embeddings, exactly as the local server does. Each such call is billed to that key. Without a key, `search` returns an error that names the offline tools, and drafting ranks past work by keywords alone.
+- **Assistants.** Tool results go to whichever assistant holds the token, and from there to the model that assistant uses.
+
+Anyone with the token can read the whole snapshot through the tools. Treat the token as you would a read credential for the documents themselves.
+
+## Settings
+
+| Variable | Required | Meaning |
+| --- | --- | --- |
+| `ARKIVE_MCP_TOKEN` | Yes | The bearer token clients must send: at least 32 printable ASCII characters with no spaces. |
+| `ARKIVE_PUBLIC_URL` | Yes | The public HTTPS origin, such as `https://arkive.example.com`: a host and an optional port, with no path, query or credentials. Its host is the only one the server answers. |
+| `ARKIVE_S3_ENDPOINT` | Yes | The storage endpoint, such as `https://storage.example.com`: an `https://` host and an optional port, with no path, query or credentials. Keys go in their own variables, never in the URL. |
+| `ARKIVE_S3_REGION` | Yes | The storage region, for example `auto`. |
+| `ARKIVE_S3_BUCKET` | Yes | The bucket name used by the S3 API. |
+| `ARKIVE_S3_ACCESS_KEY_ID` and `ARKIVE_S3_SECRET_ACCESS_KEY` | Yes | The storage credentials. They are the only credentials the server uses: AWS profiles, shared config files and instance roles are ignored. |
+| `ARKIVE_S3_KEY` | Yes | The object key of the snapshot, for example `snapshots/coastal-survey-projects.arkive.db`. |
+| `ARKIVE_SNAPSHOT_SHA256` | Yes | The SHA-256 digest of the snapshot file, as 64 lowercase hexadecimal characters. |
+| `ARKIVE_S3_ADDRESSING_STYLE` | No | `virtual` (default) or `path`, as your storage provider requires. |
+| `ARKIVE_SNAPSHOT_DIR` | No | An existing directory, such as a mounted volume, to keep the verified snapshot between restarts. Only one server process may use it at a time. |
+| `ARKIVE_SNAPSHOT_MAX_BYTES` | No | The largest snapshot the server accepts. The default is 1 GiB (1073741824 bytes). |
+| `PORT` | No | The port to listen on. The default is 8000. Railway sets it for you. |
+| `OPENAI_API_KEY` | No | Enables `search` and embedding-ranked drafting, with the data flow described above. |
+
+Pass secrets as environment variables, never as command-line arguments, which other processes on a host can read.
+
+A setting that fails these checks stops the server with an error that names the variable but does not repeat its value, because a malformed URL may contain credentials.
+
+## Logs
+
+The server's own messages report startup: which snapshot digest was fetched or reused from the cache, and the port it serves on. Messages from the libraries it uses can quote request content, such as the text of a failed tool call or a rejected `Host` header, so the remote server shows only their logger name, level and error type, followed by `message withheld`. A storage failure is reported by category, such as "the object does not exist (NoSuchKey)" or "the storage endpoint timed out", never with the storage service's own message. Startup errors do not name local paths. If the pinned file is not a snapshot this version can serve, the error says only that; run `arkive-rag inspect` on a copy of the file to see why. An unexpected failure at startup prints only the error type, with no traceback.
+
+The server writes no request log. The local `arkive-rag serve` command keeps its usual logging.
+
+## Deploying on Railway
+
+The repository holds a Dockerfile at `deploy/remote-server/Dockerfile` and nothing specific to any collection. You make a Railway template from it once, leave it unpublished, and deploy one project per collection. Collection names, bucket keys, digests and tokens live only in Railway variables, never in this repository or the template.
+
+An unpublished template is not listed in the Railway marketplace, but it is not private: anyone who has its link can deploy their own copy. Share the link only with people who should run the server, and keep every secret out of the template itself.
+
+### Creating the template
+
+In your Railway workspace, open **Templates**, choose **New Template**, and add these resources:
+
+1. **A bucket.** Give it a name, for example `snapshots`, and choose its region. The region cannot change later.
+2. **A service from GitHub.** Use the repository and branch that hold this code, for example `https://github.com/<owner>/arkive-rag/tree/<branch>`.
+   - Under **Settings**, enable public networking with a Railway domain, set the healthcheck path to `/healthz`, and set the restart policy to **On Failure** with a small retry limit.
+   - Under **Variables**, add the values below. `${{snapshots.ENDPOINT}}` and the other references point at the bucket; replace `snapshots` with your bucket's name.
+
+```text
+RAILWAY_DOCKERFILE_PATH=deploy/remote-server/Dockerfile
+ARKIVE_MCP_TOKEN=${{secret(64, "abcdef0123456789")}}
+ARKIVE_PUBLIC_URL=https://${{RAILWAY_PUBLIC_DOMAIN}}
+ARKIVE_S3_ENDPOINT=${{snapshots.ENDPOINT}}
+ARKIVE_S3_REGION=${{snapshots.REGION}}
+ARKIVE_S3_BUCKET=${{snapshots.BUCKET}}
+ARKIVE_S3_ACCESS_KEY_ID=${{snapshots.ACCESS_KEY_ID}}
+ARKIVE_S3_SECRET_ACCESS_KEY=${{snapshots.SECRET_ACCESS_KEY}}
+ARKIVE_S3_KEY=
+ARKIVE_SNAPSHOT_SHA256=
+```
+
+Leave `ARKIVE_S3_KEY` and `ARKIVE_SNAPSHOT_SHA256` empty in the template, so every deployment supplies its own. `secret(64, "abcdef0123456789")` generates a new 256-bit hexadecimal token for each deployment. Choose **Create Template** and do not publish it to the marketplace.
+
+Railway builds the service from the GitHub branch, so the build sees only files committed to that branch.
+
+If your bucket's Credentials tab says the bucket needs path-style URLs, also set `ARKIVE_S3_ADDRESSING_STYLE=path`.
+
+### Deploying a collection
+
+A new bucket is empty, so the first deployment cannot start until you upload a snapshot. Follow these steps in order:
+
+1. Build the snapshot on your own machine with `arkive-rag build`, and compute its digest:
+
+   ```sh
+   sha256sum /tmp/arkive-examples/coastal-survey-projects.arkive.db
+   ```
+
+2. Deploy the template into a new Railway project. The service fails its first start with an error that names the missing setting or object. That failure is expected: nothing is served yet.
+3. Upload the snapshot file to the bucket, either from the bucket's **Files** view or with any S3 client using the bucket's credentials.
+4. Set `ARKIVE_S3_KEY` to the object key you uploaded and `ARKIVE_SNAPSHOT_SHA256` to the digest from step 1, then redeploy the service.
+5. Check the deployment logs for `fetched and verified` and confirm that the healthcheck passed.
+
+To serve a new version of the collection, upload the new file under a new key, update both variables together, and redeploy. If the new object is missing or wrong, the new deployment fails its healthcheck. On a service without a volume, the previous deployment keeps serving until you fix it.
+
+Railway waits up to five minutes for the healthcheck by default, and the download happens within that time. For a large snapshot, raise `RAILWAY_HEALTHCHECK_TIMEOUT_SEC` and, if needed, `ARKIVE_SNAPSHOT_MAX_BYTES`.
+
+### Keeping the snapshot on a volume
+
+For a collection that holds private documents, prefer the default: no volume. The server then runs as the unprivileged user (UID 10001) the image sets up, and the snapshot lives in a temporary folder that disappears when the server stops.
+
+To avoid downloading the snapshot on every restart, you can attach a volume to the service, for example at `/data`, and set `ARKIVE_SNAPSHOT_DIR=/data`. Three constraints apply:
+
+- Railway mounts volumes owned by root, so the unprivileged user cannot write to it. Railway's documented workaround is the variable `RAILWAY_RUN_UID=0`, which runs the server as root. That removes the separation the UID 10001 user gives: the server process, and anything that compromises it, then has root's rights inside the container. Weigh that against the download time you save.
+- The cache directory belongs to one server process. At startup the server deletes leftover partial downloads in it, so do not point two services, or a service and another tool, at the same directory.
+- A service with a volume cannot run replicas. Railway stops the old deployment before starting the new one, so each redeploy has a short gap, and a redeploy that fails leaves nothing serving.
+
+### Connecting an assistant
+
+Copy the token from the service's variables and give it to the assistant through an environment variable. For OpenCode, for example:
+
+```jsonc
+{
+  "mcp": {
+    "servers": {
+      "arkive": {
+        "type": "remote",
+        "url": "https://<your-service>.up.railway.app/mcp",
+        "oauth": false,
+        "headers": { "Authorization": "Bearer {env:ARKIVE_MCP_TOKEN}" }
+      }
+    }
+  }
+}
+```
+
+The server has no OAuth sign-in, so turn off any OAuth discovery the client attempts. To revoke access, change `ARKIVE_MCP_TOKEN` on the service and redeploy; every client then needs the new token.
+
+## Running the image elsewhere
+
+The image runs on any container host that terminates HTTPS in front of it. Build it from the committed files only, so nothing untracked in your working copy, such as a `.env` file, a snapshot or notes, can enter the image:
+
+```sh
+git archive --format=tar HEAD | docker build -f deploy/remote-server/Dockerfile -t arkive-rag-remote -
+```
+
+`git archive` sends Docker the files of the `HEAD` commit, and the root `.dockerignore` then admits only the package's Python files, `pyproject.toml`, `uv.lock` and `README.md`. Use the same export for any other upload, such as `railway up`: extract `git archive HEAD` into an empty directory and upload that directory, not your working copy.
+
+Run it with the settings above. Do not expose the container port directly to the internet without TLS in front of it: the bearer token would cross the network in clear text.

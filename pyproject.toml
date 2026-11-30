@@ -7,7 +7,7 @@ requires-python = ">=3.14,<3.15"
 dependencies = [
     "docling-slim[format-html,format-xlsx]==2.153.0",
     "lxml==6.1.3",
-    "mcp==2.2.0",
+    "mcp==2.3.0",
     "numpy==2.5.3",
     "openai==3.51.0",
     "openai-agents==0.24.0",
@@ -20,9 +20,16 @@ dependencies = [
 
 [project.scripts]
 arkive-rag = "arkive_rag.cli:main"
+arkive-rag-remote = "arkive_rag.remote:main"
+
+[project.optional-dependencies]
+remote = [
+    "botocore==1.44.14",
+]
 
 [dependency-groups]
 dev = [
+    "botocore==1.44.14",
     "mypy==2.3.1",
     "pytest==9.1.1",
     "ruff==0.16.4",
@@ -34,6 +41,9 @@ build-backend = "uv_build"
 
 [tool.uv.build-backend]
 module-name = "arkive_rag"
+# The secret and corpus files .gitignore keeps out of Git never enter a distribution either,
+# even when one sits untracked inside the package directory.
+source-exclude = [".env", ".env.*", "*.arkive.db", "*.arkive.db.*", "*.eval.local.json"]
 
 [tool.mypy]
 python_version = "3.14"
@@ -43,7 +53,16 @@ explicit_package_bases = true
 mypy_path = "$MYPY_CONFIG_FILE_DIR/src"
 
 [[tool.mypy.overrides]]
-module = ["lxml", "lxml.*", "pypdfium2", "pypdfium2.*", "openpyxl", "openpyxl.*"]
+module = [
+    "botocore",
+    "botocore.*",
+    "lxml",
+    "lxml.*",
+    "openpyxl",
+    "openpyxl.*",
+    "pypdfium2",
+    "pypdfium2.*",
+]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]

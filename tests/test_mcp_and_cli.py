@@ -2,24 +2,64 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import io
 import json
+import logging
 import os
 import re
 import sqlite3
 import subprocess
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 import anyio
 import pytest
+from botocore.exceptions import (
+    ConnectTimeoutError,
+    EndpointConnectionError,
+    ReadTimeoutError,
+    ResponseStreamingError,
+    SSLError,
+)
+from botocore.response import StreamingBody
+from botocore.stub import Stubber
 from mcp import Client, StdioServerParameters
 from mcp.types import CallToolResult, ImageContent, TextContent
+from starlette.responses import PlainTextResponse
+from starlette.testclient import TestClient
+from starlette.types import ASGIApp, Message
 from typer.testing import CliRunner
 
 from arkive_rag import __version__, cli
 from arkive_rag.cli import app
-from arkive_rag.models import ArkiveError, ObservationDraft, TopicPage, document_id
+from arkive_rag.models import (
+    ArkiveError,
+    ObservationDraft,
+    SnapshotIntegrityError,
+    TopicPage,
+    document_id,
+)
+from arkive_rag.pinned_snapshot import (
+    ObjectStream,
+    SnapshotFetchError,
+    SnapshotPin,
+    prepare_pinned_snapshot,
+)
+from arkive_rag.remote import (
+    DEFAULT_LIMITS,
+    BearerGate,
+    PublicOrigin,
+    RemoteSettings,
+    RequestLimits,
+    S3Location,
+    S3ObjectStore,
+    remote_app,
+    remote_log_handler,
+    serve_remote,
+)
 from arkive_rag.server import TopicCatalog, create_mcp_server
 from arkive_rag.snapshot import (
     DRAFTING_GUIDANCE,
@@ -691,16 +731,19 @@ def test_installed_cli_serves_snapshots_over_stdio(
         cwd=tmp_path,
     )
 
-    async def run() -> tuple[str | None, CallToolResult, CallToolResult]:
+    async def run() -> tuple[str | None, Any, CallToolResult, CallToolResult]:
         async with Client(params) as client:
             info = client.server_info
+            tools = client.server_capabilities.tools
             grep = await client.call_tool("grep", {"topic": "bathymetry", "pattern": "330.9"})
             search = await client.call_tool("search", {"topic": "bathymetry", "query": "rainfall"})
-            return (info.version if info else None), grep, search
+            return (info.version if info else None), tools, grep, search
 
-    version, grep, search = anyio.run(run)
+    version, tools, grep, search = anyio.run(run)
 
     assert version == __version__
+    # Local serving keeps the SDK default: change notifications are advertised.
+    assert tools is not None and tools.list_changed is True
     assert {m["doc_id"] for m in data(grep)["matches"]} == {CHART_MEMO, HARBOUR_MEMO}
     assert "OPENAI_API_KEY" in error_text(search)
 
@@ -824,3 +867,727 @@ def test_cli_builds_differently_organised_corpora_into_different_knowledge(
         ["Churn", "CTA", "ICP"],
         ["campaign brief", "review notes"],
     )
+
+
+# Remote serving: `arkive-rag-remote` behind the bearer gate, fed by a digest-pinned object.
+
+REMOTE_HOST = "arkive.example.test"
+REMOTE_TOKEN = "fictional-token-0123456789abcdefghijklmnop"
+AUTHORIZED = {
+    "authorization": f"Bearer {REMOTE_TOKEN}",
+    "accept": "application/json, text/event-stream",
+}
+SNAPSHOT_KEY = "snapshots/bathymetry.arkive.db"
+
+
+@pytest.fixture(scope="module")
+def remote_snapshot(tmp_path_factory: pytest.TempPathFactory) -> bytes:
+    root = tmp_path_factory.mktemp("remote")
+    path = compile_snapshot(
+        root,
+        BATHYMETRY_CORPUS,
+        pdfs={"p101-harbour-lidar/harbour-chart-memo.pdf": PDF_PAGES},
+    )
+    return path.read_bytes()
+
+
+@pytest.fixture(scope="module")
+def remote_catalog(
+    remote_snapshot: bytes, tmp_path_factory: pytest.TempPathFactory
+) -> Iterator[TopicCatalog]:
+    path = tmp_path_factory.mktemp("remote-catalog") / "bathymetry.arkive.db"
+    path.write_bytes(remote_snapshot)
+    with TopicCatalog([path]) as catalog:
+        yield catalog
+
+
+def _remote_app(catalog: TopicCatalog, limits: RequestLimits = DEFAULT_LIMITS) -> ASGIApp:
+    server = create_mcp_server(catalog, change_notifications=False)
+    return remote_app(server, PublicOrigin(REMOTE_HOST), REMOTE_TOKEN, limits)
+
+
+def _rpc(method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+    return {"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}}
+
+
+def _tool_call(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    return _rpc("tools/call", {"name": name, "arguments": arguments})
+
+
+async def _asgi_request(
+    app: ASGIApp, method: str, path: str, headers: list[tuple[str, str]], query: bytes = b""
+) -> Message:
+    """One request straight through ASGI whose body must never be read; returns the response
+    start message."""
+    sent: list[Message] = []
+
+    async def receive() -> Message:
+        raise AssertionError("the request body was read")
+
+    async def send(message: Message) -> None:
+        sent.append(message)
+
+    scope = {
+        "type": "http",
+        "method": method,
+        "path": path,
+        "query_string": query,
+        "headers": [(name.encode(), value.encode()) for name, value in headers],
+    }
+    await app(scope, receive, send)
+    return sent[0]
+
+
+def test_remote_app_serves_the_tools_to_the_token_holder(remote_catalog: TopicCatalog) -> None:
+    with TestClient(_remote_app(remote_catalog), base_url=f"https://{REMOTE_HOST}") as client:
+        listed = client.post("/mcp", headers=AUTHORIZED, json=_rpc("tools/list"))
+        grep = client.post(
+            "/mcp",
+            headers=AUTHORIZED,
+            json=_tool_call("grep", {"topic": "bathymetry", "pattern": "330.9"}),
+        )
+        section = client.post(
+            "/mcp",
+            headers=AUTHORIZED,
+            json=_tool_call(
+                "read_section", {"topic": "bathymetry", "section_id": f"{CHART_MEMO}_sec_002"}
+            ),
+        )
+        page = client.post(
+            "/mcp",
+            headers=AUTHORIZED,
+            json=_tool_call(
+                "view_page", {"topic": "bathymetry", "doc_id": CHART_MEMO, "page_number": 2}
+            ),
+        )
+        stream = client.get("/mcp", headers=AUTHORIZED)
+        health = client.get("/healthz", headers={"host": "healthcheck.railway.app"})
+
+    assert listed.headers["content-type"] == "application/json"
+    assert len(listed.json()["result"]["tools"]) == 11
+    matches = grep.json()["result"]["structuredContent"]["matches"]
+    assert {m["doc_id"] for m in matches} == {CHART_MEMO, HARBOUR_MEMO}
+    assert section.json()["result"]["structuredContent"]["markdown"] == (
+        "# Outputs\n\nRaster estuary_2024_grid.tif"
+    )
+    caption, image = page.json()["result"]["content"]
+    assert "page 2 of 2" in caption["text"] and image["mimeType"] == "image/webp"
+    assert stream.status_code == 405
+    assert (health.status_code, health.text) == (200, "ok")
+
+
+MODERN_PROTOCOL = "2026-07-28"
+
+
+def _modern_post(
+    client: TestClient, method: str, params: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    """One stateless 2026-07-28 request: the protocol envelope in `_meta` and its headers."""
+    meta = {
+        "io.modelcontextprotocol/protocolVersion": MODERN_PROTOCOL,
+        "io.modelcontextprotocol/clientCapabilities": {},
+    }
+    body = _rpc(method, {**(params or {}), "_meta": meta})
+    headers = {**AUTHORIZED, "mcp-protocol-version": MODERN_PROTOCOL, "mcp-method": method}
+    if method == "tools/call":
+        headers["mcp-name"] = body["params"]["name"]
+    reply = client.post("/mcp", headers=headers, json=body)
+    assert reply.headers["content-type"].startswith("application/json")
+    return reply.json()  # type: ignore[no-any-return]
+
+
+def test_remote_server_offers_no_change_notifications_to_modern_clients(
+    remote_snapshot: bytes, tmp_path: Path
+) -> None:
+    replies: dict[str, dict[str, Any]] = {}
+
+    def modern_session(app: ASGIApp, port: int) -> None:
+        with TestClient(app, base_url=f"https://{REMOTE_HOST}") as client:
+            replies["discover"] = _modern_post(client, "server/discover")
+            capabilities = replies["discover"]["result"]["capabilities"]
+            # Checked before any listen request, so a server that would open a stream fails here.
+            assert capabilities["tools"].get("listChanged") is not True
+            replies["tools"] = _modern_post(client, "tools/list")
+            replies["grep"] = _modern_post(
+                client,
+                "tools/call",
+                {"name": "grep", "arguments": {"topic": "bathymetry", "pattern": "330.9"}},
+            )
+            replies["listen"] = _modern_post(
+                client, "subscriptions/listen", {"notifications": {"toolsListChanged": True}}
+            )
+
+    serve_remote(
+        _remote_settings(remote_snapshot, tmp_path),
+        FakeObjectStore(remote_snapshot),
+        modern_session,
+    )
+
+    capabilities = replies["discover"]["result"]["capabilities"]
+    assert set(capabilities) == {"prompts", "resources", "tools"}
+    for advertised in capabilities.values():
+        assert advertised.get("listChanged") is not True and advertised.get("subscribe") is not True
+    assert len(replies["tools"]["result"]["tools"]) == 11
+    assert len(replies["grep"]["result"]["structuredContent"]["matches"]) == 2
+    assert replies["listen"]["error"]["code"] == -32601
+
+
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [
+        ("POST", "/mcp"),
+        ("GET", "/mcp"),
+        ("DELETE", "/mcp"),
+        ("OPTIONS", "/mcp"),
+        ("PUT", "/unknown"),
+        ("GET", "/healthz/"),
+        ("HEAD", "/healthz"),
+        ("POST", "/healthz"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("authorization", "query"),
+    [
+        ([], b""),
+        ([f"Bearer {REMOTE_TOKEN[:-1]}"], b""),
+        ([f"Bearer {REMOTE_TOKEN}x"], b""),
+        ([f"Basic {REMOTE_TOKEN}"], b""),
+        ([f"Bearer {REMOTE_TOKEN}", f"Bearer {REMOTE_TOKEN}"], b""),
+        ([], f"access_token={REMOTE_TOKEN}&token={REMOTE_TOKEN}".encode()),
+    ],
+    ids=["missing", "truncated", "extended", "basic", "duplicated", "query"],
+)
+def test_remote_app_rejects_unauthenticated_requests_before_reading_them(
+    remote_catalog: TopicCatalog, method: str, path: str, authorization: list[str], query: bytes
+) -> None:
+    headers = [("host", REMOTE_HOST), *(("authorization", value) for value in authorization)]
+    start = anyio.run(_asgi_request, _remote_app(remote_catalog), method, path, headers, query)
+
+    assert start["status"] == 401
+    assert (b"www-authenticate", b"Bearer") in start["headers"]
+
+
+def test_remote_app_checks_host_origin_and_body_size_after_authentication(
+    remote_catalog: TopicCatalog,
+) -> None:
+    limits = RequestLimits(max_request_bytes=4_096, max_in_flight=8)
+    app = _remote_app(remote_catalog, limits)
+    call = json.dumps(_rpc("tools/list")).encode()
+
+    def chunked(size: int) -> Iterator[bytes]:
+        yield call[:-1] + b" " * (size - len(call)) + call[-1:]
+
+    with TestClient(app, base_url=f"https://{REMOTE_HOST}") as client:
+        foreign_host = client.post("/mcp", headers={**AUTHORIZED, "host": "x.test"}, json={})
+        unauthenticated_host = client.post("/mcp", headers={"host": "x.test"}, json={})
+        foreign_origin = client.post(
+            "/mcp", headers={**AUTHORIZED, "origin": "https://x.test"}, json=_rpc("tools/list")
+        )
+        own_origin = client.post(
+            "/mcp",
+            headers={**AUTHORIZED, "origin": f"https://{REMOTE_HOST}"},
+            json=_rpc("tools/list"),
+        )
+        # A generator body goes out chunked, with no Content-Length to refuse it up front.
+        within = client.post(
+            "/mcp",
+            headers={**AUTHORIZED, "content-type": "application/json"},
+            content=chunked(4_096),
+        )
+        beyond = client.post(
+            "/mcp",
+            headers={**AUTHORIZED, "content-type": "application/json"},
+            content=chunked(4_097),
+        )
+
+    assert (foreign_host.status_code, unauthenticated_host.status_code) == (421, 401)
+    assert (foreign_origin.status_code, own_origin.status_code) == (403, 200)
+    assert (within.status_code, beyond.status_code) == (200, 413)
+
+
+@pytest.mark.parametrize(
+    ("configured", "client_origin"),
+    [
+        (f"https://{REMOTE_HOST}:443", f"https://{REMOTE_HOST}"),
+        (f"https://{REMOTE_HOST}:08443", f"https://{REMOTE_HOST}:8443"),
+    ],
+    ids=["default port", "zero-prefixed port"],
+)
+def test_remote_app_accepts_its_public_origin_as_clients_write_it(
+    remote_catalog: TopicCatalog, configured: str, client_origin: str
+) -> None:
+    server = create_mcp_server(remote_catalog, change_notifications=False)
+    app = remote_app(server, PublicOrigin.parse(configured), REMOTE_TOKEN, DEFAULT_LIMITS)
+    call = _rpc("tools/list")
+
+    # The client writes Host from the configured URL itself: no port for 443, digits as a number.
+    with TestClient(app, base_url=configured) as client:
+        statuses = [
+            client.post("/mcp", headers=AUTHORIZED, json=call).status_code,
+            client.post(
+                "/mcp", headers={**AUTHORIZED, "origin": client_origin}, json=call
+            ).status_code,
+            client.post(
+                "/mcp", headers={**AUTHORIZED, "host": f"{REMOTE_HOST}:9443"}, json=call
+            ).status_code,
+        ]
+
+    assert statuses == [200, 200, 421]
+
+
+def test_bearer_gate_refuses_requests_beyond_its_in_flight_limit() -> None:
+    async def scenario() -> list[int]:
+        with anyio.fail_after(10):
+            return await requests()
+
+    async def requests() -> list[int]:
+        entered, release = anyio.Event(), anyio.Event()
+
+        async def slow(scope: Any, receive: Any, send: Any) -> None:
+            # Fails at once rather than waiting out the deadline when the gate lets a second
+            # request in while the first still holds the only slot.
+            assert release.is_set() or not entered.is_set(), "a request entered beyond the limit"
+            entered.set()
+            await release.wait()
+            await PlainTextResponse("done")(scope, receive, send)
+
+        gate = BearerGate(slow, REMOTE_TOKEN, max_in_flight=1)
+        statuses: list[int] = []
+
+        async def request() -> None:
+            start = await _asgi_request(gate, "POST", "/mcp", list(AUTHORIZED.items()))
+            statuses.append(start["status"])
+
+        async with anyio.create_task_group() as group:
+            group.start_soon(request)
+            await entered.wait()
+            await request()
+            release.set()
+        await request()
+        return statuses
+
+    assert anyio.run(scenario) == [503, 200, 200]
+
+
+class FakeObjectStore:
+    """Serves `data` under `SNAPSHOT_KEY` in 64 KiB chunks, optionally declaring another length
+    or failing partway, and counts how often it is opened."""
+
+    def __init__(
+        self, data: bytes, *, declared: int | None = None, fail_at: int | None = None
+    ) -> None:
+        self.data, self.declared, self.fail_at = data, declared, fail_at
+        self.opened = self.served = 0
+
+    @contextmanager
+    def stream(self, key: str) -> Iterator[ObjectStream]:
+        assert key == SNAPSHOT_KEY
+        self.opened += 1
+
+        def chunks() -> Iterator[bytes]:
+            for start in range(0, len(self.data), 65_536):
+                if self.fail_at is not None and start >= self.fail_at:
+                    raise SnapshotFetchError("connection reset")
+                self.served += len(self.data[start : start + 65_536])
+                yield self.data[start : start + 65_536]
+
+        declared = len(self.data) if self.declared is None else self.declared
+        yield ObjectStream(declared, chunks())
+
+
+def _remote_settings(data: bytes, directory: Path, max_bytes: int = 10**8) -> RemoteSettings:
+    return RemoteSettings(
+        token=REMOTE_TOKEN,
+        public_origin=PublicOrigin(REMOTE_HOST),
+        storage=S3Location("https://s3.example.test", "auto", "bucket", "id", "secret"),
+        pin=SnapshotPin(SNAPSHOT_KEY, hashlib.sha256(data).hexdigest(), max_bytes),
+        snapshot_dir=directory,
+        port=8000,
+    )
+
+
+class RecordingRunner:
+    """Stands in for the listener: records each start and greps the served app once."""
+
+    def __init__(self) -> None:
+        self.matches: list[int] = []
+
+    def __call__(self, app: ASGIApp, port: int) -> None:
+        with TestClient(app, base_url=f"https://{REMOTE_HOST}") as client:
+            reply = client.post(
+                "/mcp",
+                headers=AUTHORIZED,
+                json=_tool_call("grep", {"topic": "bathymetry", "pattern": "330.9"}),
+            )
+        self.matches.append(len(reply.json()["result"]["structuredContent"]["matches"]))
+
+
+def test_remote_startup_publishes_the_pinned_snapshot_and_reuses_it_without_the_store(
+    remote_snapshot: bytes, tmp_path: Path
+) -> None:
+    settings = _remote_settings(remote_snapshot, tmp_path)
+    runner = RecordingRunner()
+    (tmp_path / ".arkive-download-crashed.partial").write_bytes(b"left by a crash")
+
+    store = FakeObjectStore(remote_snapshot)
+    serve_remote(settings, store, runner)
+    serve_remote(settings, FakeObjectStore(b"must not be fetched"), runner)
+
+    published = tmp_path / f"{settings.pin.sha256}.arkive.db"
+    assert runner.matches == [2, 2]
+    assert store.opened == 1
+    assert [p.name for p in tmp_path.iterdir()] == [published.name]
+    assert published.read_bytes() == remote_snapshot
+    assert published.stat().st_mode & 0o777 == 0o600
+
+
+def test_remote_log_keeps_startup_records_and_withholds_caller_input(
+    remote_snapshot: bytes, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    replies: list[Any] = []
+
+    def canary_requests(app: ASGIApp, port: int) -> None:
+        with TestClient(app, base_url=f"https://{REMOTE_HOST}") as client:
+            replies.append(
+                client.post(
+                    "/mcp",
+                    headers=AUTHORIZED,
+                    json=_tool_call("grep", {"topic": "topic-canary", "pattern": "x"}),
+                )
+            )
+            replies.append(
+                client.post("/mcp", headers={**AUTHORIZED, "host": "host-canary.test"}, json={})
+            )
+            replies.append(
+                client.post(
+                    "/mcp",
+                    headers={**AUTHORIZED, "origin": "https://origin-canary.test"},
+                    json=_rpc("tools/list"),
+                )
+            )
+        try:
+            raise ValueError("exception-canary")
+        except ValueError:
+            logging.getLogger("uvicorn.error").exception("Exception in ASGI application")
+
+    stream = io.StringIO()
+    handler = remote_log_handler(stream)
+    root = logging.getLogger()
+    caplog.set_level(logging.INFO)
+    root.addHandler(handler)
+    try:
+        serve_remote(
+            _remote_settings(remote_snapshot, tmp_path),
+            FakeObjectStore(remote_snapshot),
+            canary_requests,
+        )
+    finally:
+        root.removeHandler(handler)
+
+    logged = stream.getvalue()
+    tool_error = replies[0].json()["result"]
+    assert tool_error["isError"] and "topic-canary" in tool_error["content"][0]["text"]
+    assert [reply.status_code for reply in replies[1:]] == [421, 403]
+    # The dependencies did log the canaries; the remote handler passed none of them on.
+    for canary in ("topic-canary", "host-canary", "origin-canary", "exception-canary"):
+        assert canary in caplog.text
+        assert canary not in logged
+    assert "INFO arkive_rag.pinned_snapshot: snapshot " in logged
+    assert "WARNING mcp.server.transport_security: message withheld" in logged
+    assert "ERROR uvicorn.error: message withheld (ValueError)" in logged
+
+
+@pytest.mark.parametrize(
+    "case", ["digest mismatch", "declared oversize", "lying length", "short transfer", "reset"]
+)
+def test_remote_startup_fails_closed_on_a_bad_transfer(
+    remote_snapshot: bytes, tmp_path: Path, case: str
+) -> None:
+    settings = _remote_settings(remote_snapshot, tmp_path, max_bytes=len(remote_snapshot))
+    store = {
+        "digest mismatch": FakeObjectStore(remote_snapshot[:-1] + b"\0"),
+        "declared oversize": FakeObjectStore(remote_snapshot + b"\0"),
+        "lying length": FakeObjectStore(remote_snapshot * 8, declared=10),
+        "short transfer": FakeObjectStore(remote_snapshot[:65_536], declared=len(remote_snapshot)),
+        "reset": FakeObjectStore(remote_snapshot, fail_at=65_536),
+    }[case]
+    runner = RecordingRunner()
+
+    with pytest.raises(SnapshotFetchError):
+        serve_remote(settings, store, runner)
+
+    assert runner.matches == []
+    assert list(tmp_path.iterdir()) == []
+    # The byte limit holds while streaming, whatever length the store declared.
+    assert store.served <= len(remote_snapshot) + 65_536
+
+
+def test_remote_startup_refuses_pinned_bytes_that_are_not_a_snapshot(tmp_path: Path) -> None:
+    data = b"SQLite format 3\0 but nothing else"
+    started: list[int] = []
+
+    with pytest.raises(SnapshotIntegrityError):
+        serve_remote(
+            _remote_settings(data, tmp_path),
+            FakeObjectStore(data),
+            lambda app, port: started.append(port),
+        )
+
+    assert started == []
+
+
+def test_remote_startup_never_serves_a_copy_that_differs_from_the_pin(
+    remote_snapshot: bytes, tmp_path: Path
+) -> None:
+    settings = _remote_settings(remote_snapshot, tmp_path)
+    runner = RecordingRunner()
+    serve_remote(settings, FakeObjectStore(remote_snapshot), runner)
+    published = tmp_path / f"{settings.pin.sha256}.arkive.db"
+    published.write_bytes(remote_snapshot[:-1] + b"\0")
+
+    # A corrupted local copy is fetched again; when the store fails, nothing is served.
+    with pytest.raises(SnapshotFetchError):
+        serve_remote(settings, FakeObjectStore(remote_snapshot, fail_at=0), runner)
+    assert list(tmp_path.iterdir()) == []
+    refetch = FakeObjectStore(remote_snapshot)
+    serve_remote(settings, refetch, runner)
+    # A new pin with an unreachable object does not fall back to the copy already on disk.
+    with pytest.raises(SnapshotFetchError):
+        serve_remote(
+            _remote_settings(remote_snapshot + b"\0", tmp_path),
+            FakeObjectStore(remote_snapshot, fail_at=0),
+            runner,
+        )
+
+    assert (refetch.opened, runner.matches) == (1, [2, 2])
+    assert published.read_bytes() == remote_snapshot
+
+
+REMOTE_ENV = {
+    "ARKIVE_MCP_TOKEN": REMOTE_TOKEN,
+    "ARKIVE_PUBLIC_URL": f"https://{REMOTE_HOST}",
+    "ARKIVE_S3_ENDPOINT": "https://s3.example.test",
+    "ARKIVE_S3_REGION": "auto",
+    "ARKIVE_S3_BUCKET": "fictional-bucket",
+    "ARKIVE_S3_KEY": SNAPSHOT_KEY,
+    "ARKIVE_S3_ACCESS_KEY_ID": "fictional-key-id",
+    "ARKIVE_S3_SECRET_ACCESS_KEY": "fictional-secret-key",
+    "ARKIVE_SNAPSHOT_SHA256": "a" * 64,
+}
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("ARKIVE_MCP_TOKEN", "short-token"),
+        ("ARKIVE_MCP_TOKEN", "fictional token with spaces 0123456789"),
+        ("ARKIVE_PUBLIC_URL", f"http://{REMOTE_HOST}"),
+        ("ARKIVE_PUBLIC_URL", f"https://{REMOTE_HOST}/mcp"),
+        ("ARKIVE_PUBLIC_URL", f"https://{REMOTE_HOST}:canary"),
+        ("ARKIVE_PUBLIC_URL", f"https://{REMOTE_HOST}:0"),
+        ("ARKIVE_S3_ENDPOINT", "http://s3.example.test"),
+        ("ARKIVE_S3_ENDPOINT", "https://canary-id:canary-secret@s3.example.test"),
+        ("ARKIVE_S3_ENDPOINT", "https://s3.example.test/?canary=1"),
+        ("ARKIVE_S3_ENDPOINT", "https://s3.example.test/#canary"),
+        ("ARKIVE_S3_ENDPOINT", "https://s3.example.test/canary-bucket"),
+        ("ARKIVE_S3_ENDPOINT", "https://:9000"),
+        ("ARKIVE_S3_ENDPOINT", "https://s3.example.test:"),
+        ("ARKIVE_S3_ENDPOINT", "https://s3.example.test:99999"),
+        ("ARKIVE_S3_ENDPOINT", "https://s3.example.test:\u00b9"),
+        ("ARKIVE_S3_ENDPOINT", "https://[canary"),
+        ("ARKIVE_S3_KEY", ""),
+        ("ARKIVE_SNAPSHOT_SHA256", "A" * 64),
+        ("ARKIVE_SNAPSHOT_MAX_BYTES", "0"),
+        ("ARKIVE_SNAPSHOT_MAX_BYTES", "\u00b2"),
+        ("ARKIVE_SNAPSHOT_MAX_BYTES", "9" * 5000),
+        ("PORT", "70000"),
+        ("PORT", "+8000"),
+    ],
+)
+def test_remote_settings_reject_unsafe_configuration(name: str, value: str) -> None:
+    with pytest.raises(ArkiveError, match=name) as refused:
+        RemoteSettings.from_environ({**REMOTE_ENV, name: value})
+
+    # A refused value is never echoed: a malformed URL may carry credentials.
+    assert "canary" not in str(refused.value)
+
+
+def test_remote_settings_keep_credentials_out_of_their_representation() -> None:
+    settings = RemoteSettings.from_environ(
+        {
+            **REMOTE_ENV,
+            "ARKIVE_S3_ENDPOINT": "https://S3.Example.test:09000/",
+            "ARKIVE_SNAPSHOT_DIR": "/data",
+            "PORT": "8080",
+        }
+    )
+
+    assert (settings.public_origin.origin, settings.port) == (f"https://{REMOTE_HOST}", 8080)
+    assert settings.storage.endpoint == "https://s3.example.test:9000"
+    assert settings.snapshot_dir == Path("/data")
+    assert settings.pin.max_bytes == 1024**3
+    assert REMOTE_TOKEN not in repr(settings) and "fictional-secret-key" not in repr(settings)
+
+
+def _run_installed_remote(cwd: Path, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [str(ARKIVE_RAG.with_name("arkive-rag-remote"))],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env={**CHILD_ENV, **env},
+        cwd=cwd,
+        check=False,
+    )
+
+
+def test_installed_remote_server_reads_no_env_file(tmp_path: Path) -> None:
+    # Were the file read, its valid token would pass and its bad digest would be reported.
+    dotenv = {**REMOTE_ENV, "ARKIVE_SNAPSHOT_SHA256": "A" * 64}
+    (tmp_path / ".env").write_text(
+        "".join(f"{name}={value}\n" for name, value in dotenv.items()), encoding="utf-8"
+    )
+    result = _run_installed_remote(tmp_path, {})
+
+    assert result.returncode == 1
+    assert "ARKIVE_MCP_TOKEN must be" in result.stderr
+
+
+@pytest.mark.parametrize("case", ["invalid metadata", "missing directory", "not a regular file"])
+def test_installed_remote_server_reports_startup_refusals_without_paths_or_contents(
+    remote_snapshot: bytes, tmp_path: Path, case: str
+) -> None:
+    # Each case fails before the store is asked for anything, so no network call is made.
+    directory = tmp_path / "canary-directory"
+    directory.mkdir()
+    sha256 = "a" * 64
+    if case == "invalid metadata":
+        # A cached copy whose digest matches its pin, so it is reused and then opened.
+        copy = tmp_path / "copy.arkive.db"
+        copy.write_bytes(remote_snapshot)
+        with sqlite3.connect(copy) as db:
+            db.execute("UPDATE corpus_meta SET value = 'canary' WHERE key = 'embedding_dimensions'")
+        db.close()
+        sha256 = hashlib.sha256(copy.read_bytes()).hexdigest()
+        copy.rename(directory / f"{sha256}.arkive.db")
+        expected = "error: the pinned object is not a snapshot this Arkive version can serve"
+    elif case == "missing directory":
+        directory.rmdir()
+        expected = "error: the snapshot directory does not exist"
+    else:
+        (directory / f"{sha256}.arkive.db").mkdir()
+        expected = f"error: {sha256}.arkive.db in the snapshot directory exists and is not a"
+    env = {**REMOTE_ENV, "ARKIVE_SNAPSHOT_SHA256": sha256, "ARKIVE_SNAPSHOT_DIR": str(directory)}
+    result = _run_installed_remote(tmp_path, env)
+
+    assert result.returncode == 1
+    assert expected in result.stderr
+    assert "serving on port" not in result.stderr
+    assert "canary" not in result.stderr and "Traceback" not in result.stderr
+
+
+def test_installed_remote_server_reports_unexpected_failures_without_details(
+    tmp_path: Path,
+) -> None:
+    # A directory where leftover partial downloads are removed cannot be unlinked, whatever
+    # the user, so startup fails before the store with an OSError naming the path.
+    directory = tmp_path / "canary-directory"
+    (directory / ".arkive-download-canary.partial").mkdir(parents=True)
+    result = _run_installed_remote(tmp_path, {**REMOTE_ENV, "ARKIVE_SNAPSHOT_DIR": str(directory)})
+
+    assert result.returncode == 1
+    assert result.stderr.strip().endswith("error: stopped by an unexpected IsADirectoryError")
+    assert "canary" not in result.stderr and "Traceback" not in result.stderr
+
+
+def test_s3_object_store_uses_only_its_own_credentials_and_hides_them_in_errors(
+    remote_snapshot: bytes, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("AWS_PROFILE", "profile-that-does-not-exist")
+    settings = _remote_settings(remote_snapshot, tmp_path)
+    store = S3ObjectStore.connect(settings.storage)
+    stubber = Stubber(store._client)
+    stubber.add_response(
+        "get_object",
+        {
+            "Body": StreamingBody(io.BytesIO(remote_snapshot), len(remote_snapshot)),
+            "ContentLength": len(remote_snapshot),
+        },
+        {"Bucket": "bucket", "Key": SNAPSHOT_KEY},
+    )
+    stubber.add_client_error("get_object", "NoSuchKey", "The specified key does not exist.")
+    stubber.add_client_error(
+        "get_object", "CanaryCode", "canary text chosen by the service", http_status_code=418
+    )
+
+    with stubber:
+        path = prepare_pinned_snapshot(settings.pin, store, tmp_path)
+        path.unlink()
+        with pytest.raises(SnapshotFetchError) as missing:
+            prepare_pinned_snapshot(settings.pin, store, tmp_path)
+        with pytest.raises(SnapshotFetchError) as refused:
+            prepare_pinned_snapshot(settings.pin, store, tmp_path)
+
+    assert str(missing.value).endswith("the object does not exist (NoSuchKey)")
+    assert str(refused.value).endswith("refused the request with HTTP status 418")
+    assert "canary" not in str(refused.value).lower() and missing.value.__cause__ is None
+    assert list(tmp_path.iterdir()) == []
+
+
+CANARY_URL = "https://canary-id:canary-secret@s3.example.test/canary?X-Amz-Signature=canary"
+
+
+class FailingS3Client:
+    """A botocore client stand-in whose `get_object`, or the body it returns, raises."""
+
+    def __init__(self, on_request: Exception | None, on_read: Exception | None) -> None:
+        self.on_request, self.on_read = on_request, on_read
+
+    def get_object(self, Bucket: str, Key: str) -> dict[str, Any]:
+        if self.on_request is not None:
+            raise self.on_request
+        on_read = self.on_read
+
+        class Body:
+            def iter_chunks(self, size: int) -> Iterator[bytes]:
+                yield b"partial"
+                assert on_read is not None
+                raise on_read
+
+            def close(self) -> None:
+                pass
+
+        return {"Body": Body(), "ContentLength": 100}
+
+
+@pytest.mark.parametrize(
+    ("on_request", "on_read", "expected"),
+    [
+        (EndpointConnectionError(endpoint_url=CANARY_URL), None, "cannot be reached"),
+        (ConnectTimeoutError(endpoint_url=CANARY_URL), None, "timed out"),
+        (SSLError(endpoint_url=CANARY_URL, error="canary"), None, "TLS connection"),
+        (None, ReadTimeoutError(endpoint_url=CANARY_URL), "transfer failed: the storage endpoint"),
+        (None, ResponseStreamingError(error="canary"), "(ResponseStreamingError)"),
+    ],
+)
+def test_s3_object_store_reports_failures_by_category_without_their_text(
+    tmp_path: Path, on_request: Exception | None, on_read: Exception | None, expected: str
+) -> None:
+    store = S3ObjectStore(FailingS3Client(on_request, on_read), "bucket")
+    pin = SnapshotPin(SNAPSHOT_KEY, "a" * 64, 1000)
+
+    with pytest.raises(SnapshotFetchError) as refused:
+        prepare_pinned_snapshot(pin, store, tmp_path)
+
+    assert expected in str(refused.value)
+    assert "canary" not in str(refused.value)
+    assert refused.value.__suppress_context__ and refused.value.__cause__ is None
+
+
+def test_s3_object_store_setup_failure_names_only_the_settings() -> None:
+    location = S3Location("https://s3.example.test", "canary region!", "bucket", "id", "secret")
+
+    with pytest.raises(ArkiveError, match="ARKIVE_S3_REGION") as refused:
+        S3ObjectStore.connect(location)
+
+    assert "canary" not in str(refused.value)

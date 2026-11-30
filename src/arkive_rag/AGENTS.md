@@ -14,6 +14,8 @@ Refines root `AGENTS.md` for the installable `arkive_rag` Python package (Python
 | `snapshot.py` | Schema `7.0` SQLite writer (`write_snapshot`, atomic `0600` rename; verified `document_attributes` and deterministic `document_tables`/`table_rows`/`table_rows_fts`), read-only `TopicSnapshot.open` integrity verifier, the one version-scope rule `_resolve_scope` (`filters`, `deliverable_type`, `versions`), FTS5 + L2 cosine RRF search with version-family cap, `grep` with table-header context, `query_tables`, and `prepare_draft` packet builder. |
 | `server.py` | FastMCP server exposing the eleven tools over `stdio` or `streamable-http` (`--allow-nonlocal` guard for non-loopback hosts) and `server_instructions` (including sole-topic summary). |
 | `cli.py` | Typer CLI (`arkive-rag build | inspect | grep | search | serve`). |
+| `pinned_snapshot.py` | Digest-pinned snapshot download through the `ObjectStore` protocol: streaming byte limit, length and SHA-256 checks, atomic digest-named publish, verified cache reuse. No network client here. |
+| `remote.py` | `arkive-rag-remote` composition root: env-only settings (never `.env`), botocore `S3ObjectStore` (explicit keys only), `BearerGate` around the stateless SDK app, catalog opened before the listener. |
 
 ## Non-negotiable package invariants
 

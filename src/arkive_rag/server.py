@@ -145,9 +145,20 @@ def server_instructions(catalog: TopicCatalog) -> str:
     )
 
 
-def create_mcp_server(catalog: TopicCatalog, embed_query: QueryEmbedder | None = None) -> MCPServer:
+def create_mcp_server(
+    catalog: TopicCatalog,
+    embed_query: QueryEmbedder | None = None,
+    *,
+    change_notifications: bool = True,
+) -> MCPServer:
+    """The eleven tools over `catalog`. With `change_notifications=False` the server
+    advertises no change notifications to 2026-07-28 clients and answers
+    `subscriptions/listen` with Method not found instead of holding a stream open."""
     server = MCPServer(
-        name="arkive-rag", instructions=server_instructions(catalog), version=__version__
+        name="arkive-rag",
+        instructions=server_instructions(catalog),
+        version=__version__,
+        subscriptions=None if change_notifications else False,
     )
 
     @server.tool()

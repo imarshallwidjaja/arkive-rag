@@ -178,7 +178,7 @@ def inspect(snapshot: Path) -> None:
         )
 
 
-def _embedder_for(snapshots: list[TopicSnapshot]) -> QueryEmbedder | None:
+def query_embedder_for(snapshots: list[TopicSnapshot]) -> QueryEmbedder | None:
     """Query embedder matching the snapshots' embedding space, or None without an API key."""
     if not snapshots or not os.environ.get("OPENAI_API_KEY"):
         return None
@@ -209,7 +209,7 @@ def search(
     """Hybrid search of a snapshot (needs OPENAI_API_KEY)."""
     filters = _parse_filters(filter_values)
     with _domain_errors(), TopicSnapshot.open(snapshot) as snap:
-        embedder = _embedder_for([snap])
+        embedder = query_embedder_for([snap])
         if embedder is None:
             raise ArkiveError("search needs OPENAI_API_KEY; use grep for offline exact matching")
         result = snap.search(
@@ -264,7 +264,7 @@ def serve(
         )
         raise typer.Exit(1)
     with _domain_errors(), TopicCatalog(snapshots) as catalog:
-        server = create_mcp_server(catalog, _embedder_for(catalog.snapshots))
+        server = create_mcp_server(catalog, query_embedder_for(catalog.snapshots))
         if transport == "stdio":
             server.run("stdio")
         else:
