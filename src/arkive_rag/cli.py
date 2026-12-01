@@ -268,7 +268,10 @@ def serve(
         if transport == "stdio":
             server.run("stdio")
         else:
-            server.run("streamable-http", host=host, port=port)
+            # Each tool result goes back as one JSON body. As one SSE event, a large `view_page`
+            # image would exceed the MCP SDK client's default 1 MiB event limit. The GET and
+            # `subscriptions/listen` notification streams stay SSE.
+            server.run("streamable-http", host=host, port=port, json_response=True)
 
 
 def main() -> None:

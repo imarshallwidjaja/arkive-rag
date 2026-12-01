@@ -6,10 +6,13 @@ import io
 import json
 import logging
 import os
+import random
 import re
+import socket
 import sqlite3
 import subprocess
 import sys
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -28,6 +31,7 @@ from botocore.response import StreamingBody
 from botocore.stub import Stubber
 from mcp import Client, StdioServerParameters
 from mcp.types import CallToolResult, ImageContent, TextContent
+from PIL import Image
 from starlette.responses import PlainTextResponse
 from starlette.testclient import TestClient
 from starlette.types import ASGIApp, Message
@@ -35,6 +39,7 @@ from typer.testing import CliRunner
 
 from arkive_rag import __version__, cli
 from arkive_rag.cli import app
+from arkive_rag.compiler import encode_page_image
 from arkive_rag.models import (
     ArkiveError,
     ObservationDraft,
@@ -748,6 +753,75 @@ def test_installed_cli_serves_snapshots_over_stdio(
     assert "OPENAI_API_KEY" in error_text(search)
 
 
+@contextmanager
+def _installed_cli_over_local_http(snapshot: Path, cwd: Path) -> Iterator[str]:
+    """`arkive-rag serve --transport streamable-http` on a free loopback port; yields its URL."""
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    http = ["--transport", "streamable-http", "--port", str(port)]
+    process = subprocess.Popen(
+        [str(ARKIVE_RAG), "serve", str(snapshot), *http],
+        env=CHILD_ENV,
+        cwd=cwd,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        deadline = time.monotonic() + 30
+        while True:
+            try:
+                socket.create_connection(("127.0.0.1", port), timeout=1).close()
+                break
+            except OSError:
+                assert process.poll() is None and time.monotonic() < deadline
+                time.sleep(0.05)
+        yield f"http://127.0.0.1:{port}/mcp"
+    finally:
+        process.terminate()
+        process.wait(timeout=30)
+
+
+def test_installed_cli_returns_a_whole_large_page_over_local_http(
+    snapshots: tuple[Path, Path], tmp_path: Path
+) -> None:
+    # A noisy page encoded as a build encodes it: well past the MCP client's 1 MiB limit on one
+    # server-sent event once base64-encoded.
+    noise = Image.frombytes("RGB", (1_400, 1_400), random.Random(7).randbytes(1_400 * 1_400 * 3))
+    webp = encode_page_image(noise)
+    assert len(base64.b64encode(webp)) > 1024 * 1024
+    with sqlite3.connect(snapshots[0]) as db:
+        db.execute(
+            "UPDATE pages SET webp_bytes = ? WHERE doc_id = ? AND page_number = 2",
+            (webp, CHART_MEMO),
+        )
+    db.close()
+    page = {"topic": "bathymetry", "doc_id": CHART_MEMO, "page_number": 2}
+
+    async def run() -> dict[str, Any]:
+        seen: dict[str, Any] = {}
+        with _installed_cli_over_local_http(snapshots[0], tmp_path) as url:
+            for mode in ("legacy", "auto"):
+                with anyio.fail_after(60):
+                    async with Client(url, mode=mode) as client:
+                        seen[client.protocol_version] = await client.call_tool("view_page", page)
+                        if mode == "auto":
+                            async with client.listen(tools_list_changed=True) as subscription:
+                                seen["listen"] = subscription.honored
+        return seen
+
+    seen = anyio.run(run)
+
+    for era in ("2025-11-25", "2026-07-28"):
+        result = seen[era]
+        assert not result.is_error, result.content
+        caption, image = result.content
+        assert isinstance(caption, TextContent) and "page 2 of 2" in caption.text
+        assert isinstance(image, ImageContent) and base64.b64decode(image.data) == webp
+    # Change notifications still reach a modern client on its listen stream.
+    assert seen["listen"].tools_list_changed is True
+
+
 def test_cli_refuses_non_loopback_http_without_explicit_opt_in(
     snapshots: tuple[Path, Path], tmp_path: Path
 ) -> None:
@@ -961,6 +1035,7 @@ def test_remote_app_serves_the_tools_to_the_token_holder(remote_catalog: TopicCa
             ),
         )
         stream = client.get("/mcp", headers=AUTHORIZED)
+        slashed = client.post("/mcp/", headers=AUTHORIZED, json=_rpc("tools/list"))
         health = client.get("/healthz", headers={"host": "healthcheck.railway.app"})
 
     assert listed.headers["content-type"] == "application/json"
@@ -973,6 +1048,8 @@ def test_remote_app_serves_the_tools_to_the_token_holder(remote_catalog: TopicCa
     caption, image = page.json()["result"]["content"]
     assert "page 2 of 2" in caption["text"] and image["mimeType"] == "image/webp"
     assert stream.status_code == 405
+    # Only the exact path serves MCP; a near miss is not redirected to it.
+    assert slashed.status_code == 404 and "location" not in slashed.headers
     assert (health.status_code, health.text) == (200, "ok")
 
 

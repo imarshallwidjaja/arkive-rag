@@ -1,6 +1,6 @@
 # Data boundaries, security, and cost
 
-Arkive sends document content to OpenAI only while it builds a snapshot. After the build, the snapshot is a local file that the server reads without any generative AI calls. Every paid command accepts a spending limit.
+Arkive sends document content to OpenAI only while it builds a snapshot. After the build, the snapshot is a local file that the server reads without any generative AI calls. The build and evaluation commands, which make paid calls, accept a spending limit.
 
 ![A private vault: documents and the snapshot stay with the team, and only build requests and optional query embeddings go out to OpenAI](assets/privacy-vault-concept.png)
 
@@ -28,6 +28,7 @@ The AI assistant that calls Arkive is a separate program. It sends the tool resu
 - **No fetches from HTML.** Arkive reads an HTML page from its saved bytes only, and fetches none of its images from the network or from disk.
 - **Outputs kept out of the source folder.** The build refuses to write a snapshot or cache inside the folder it reads.
 - **Local-only HTTP by default.** When served over HTTP (`--transport streamable-http`), the server listens only on this machine (`127.0.0.1`). The HTTP mode has no built-in authentication, so serving to other hosts requires the explicit `--allow-nonlocal` option. For access from other machines, use the separate token-protected remote server described in [Serving a snapshot remotely](remote-serving.md).
+- **One token for remote access.** The remote server's bearer token is its only access control. Anyone who holds it can read the whole snapshot and, when the service has an OpenAI key, make embedding calls billed to that key. To revoke access, change the token and redeploy.
 - **Private data outside Git.** Keep client documents and snapshots in a private store outside this repository. `.gitignore` includes rules for snapshots (`*.arkive.db` and `*.arkive.db.*`) and local evaluation packs (`*.eval.local.json`). It does not automatically exclude client documents.
 
 ## Cost and spending limits
@@ -52,7 +53,9 @@ Arkive uses three fixed OpenAI models:
 
 Reading pages and describing each document make up most of the cost of the large archive, so build cost grows mainly with the number of rendered pages and the amount of document text. Adding one file to a cached build reads only that file and repeats the collection-wide pass. On the previous version, adding a 127th Markdown file this way cost $0.28.
 
-**Effect on the assistant's own model bill.** The server costs nothing to run beyond the optional query embeddings. Its effect on the assistant's bill comes from keeping results small. On the 126-file archive:
+**Serving costs.** The local server costs nothing to run beyond the optional query embeddings. The remote server also runs on a paid host, which bills the service, the snapshot's storage and any volume; [Serving a snapshot remotely](remote-serving.md#data-sent-off-the-server-and-cost) describes those costs. Neither server has a spending limit on query embeddings.
+
+**Effect on the assistant's own model bill.** The server's effect on the assistant's bill comes from keeping results small. On the 126-file archive:
 
 - A question about a current value used about 5,000 input tokens with Arkive, about half of what the raw-file tools used.
 - A question about four projects' interrogators and alarm levels used 40,600 input tokens with Arkive against 90,200 with raw-file tools.

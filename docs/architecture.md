@@ -1387,7 +1387,13 @@ sections with `read_section`.
 
 Over `streamable-http`, `arkive-rag serve` has no authentication, so it refuses a
 host other than `127.0.0.1`, `localhost` or `::1` unless `--allow-nonlocal` is
-given; [remote serving](#remote-serving) is the authenticated alternative. The
+given; [remote serving](#remote-serving) is the authenticated alternative. It
+runs the SDK's stateful transport with `json_response=True`: each POST is
+answered with one JSON body, because the MCP SDK client (`mcp` 2.3.0) refuses
+a server-sent event over 1 MiB and a `view_page` image can exceed that once
+base64-encoded. The 2025-era `GET /mcp` stream and 2026-07-28
+`subscriptions/listen` stay server-sent events, so change notifications still
+reach clients; no tool sends progress or log notifications during a call. The
 server reports the package version to clients.
 
 `search` needs `OPENAI_API_KEY` in the server environment and all served
@@ -1426,7 +1432,8 @@ Startup, in `serve_remote`:
 2. `S3ObjectStore.connect` builds a botocore client from the given endpoint and
    keys only: profile, config file and credentials file are blanked, so no AWS
    profile, shared file or instance role is consulted. Timeouts are 10 s
-   connect and 60 s read, with botocore standard retries (3 attempts). A
+   connect and 60 s read, with botocore standard retries (`max_attempts=3`,
+   which botocore counts as retries: at most four attempts per request). A
    client setup failure becomes an `ArkiveError` naming the endpoint and
    region settings and the exception type. Store errors become
    `SnapshotFetchError` without their cause chain or message
@@ -1436,8 +1443,10 @@ Startup, in `serve_remote`:
    category, because botocore messages quote endpoint URLs and service text.
 3. `prepare_pinned_snapshot` removes leftover `.arkive-download-*.partial`
    files, then reuses `<sha256>.arkive.db` in the directory only if it is a
-   regular file within the byte limit whose SHA-256 still matches; otherwise
-   it deletes it. A fetch streams into a `mkstemp` (0600) file in the same
+   regular file (not a symlink) within the byte limit whose SHA-256 still
+   matches. A regular file that fails the check is deleted and fetched again.
+   Any other entry at that name (a symlink, directory or special file) stops
+   startup with `SnapshotFetchError` and is left in place. A fetch streams into a `mkstemp` (0600) file in the same
    directory, refuses a declared length or a running byte count above the
    limit, requires the received count to equal the declared length and the
    digest to equal the pin, fsyncs, renames into place and fsyncs the
@@ -1470,7 +1479,10 @@ Request handling, in `remote_app`:
   while streaming, `413`) and DNS-rebinding protection allowing only the
   public host (`421` otherwise) and origin (`403` otherwise). `GET /mcp` gets
   `405`, because a stateless server sends no unprompted messages and an idle
-  event stream would hold an in-flight slot.
+  event stream would hold an in-flight slot. The app's router has
+  `redirect_slashes` turned off, so `/mcp/` gets `404`: Starlette's redirect
+  would build its `Location` from the request's `Host` header before the
+  transport's Host check runs.
 - `serve_remote` builds the server with
   `create_mcp_server(..., change_notifications=False)`, which passes
   `subscriptions=False` to the SDK's `MCPServer` (available from `mcp`
@@ -1482,7 +1494,10 @@ Request handling, in `remote_app`:
 
 The query embedder is `query_embedder_for`, as in `arkive-rag serve`, so
 `search` and `prepare_draft` embed query text only when `OPENAI_API_KEY` is
-set in the service environment.
+set in the service environment. The bearer token is the only authority: every
+holder can read the whole catalog and, with a key set, start embedding calls
+billed to it. Serving sets no spend limit; `RequestLimits` bounds only
+concurrency and body size.
 
 Logging, in `main`: the root logger gets one `remote_log_handler` on stderr at
 INFO, and Python warnings are captured into logging. Its
@@ -1505,8 +1520,11 @@ and `src/arkive_rag/*.py` (the package is one flat module directory), and the
 Dockerfile copies only those files. Documented builds use a tracked-only
 context (`git archive HEAD | docker build -f deploy/remote-server/Dockerfile -`),
 and Railway builds from the Git branch. `[tool.uv.build-backend]
-source-exclude` keeps `.env`, `.env.*`, `*.arkive.db`, `*.arkive.db.*` and
-`*.eval.local.json` out of both distributions; uv's build backend has no
+source-exclude` keeps the secret and corpus patterns `.gitignore` lists out of
+both distributions: `.env`, `.env.*`, `*.pem`, `*.key`, `*.p12`, `*.pfx`,
+`secrets/**`, `.secrets/**`, `*.arkive.db`, `*.arkive.db.*` and
+`*.eval.local.json` (uv's globs need `/**` to match a directory's contents at
+any depth); uv's build backend has no
 include list for module files, so another untracked file inside
 `src/arkive_rag/` would enter a wheel built from a working copy. The
 repository holds no Railway project IDs, template IDs, bucket keys, digests

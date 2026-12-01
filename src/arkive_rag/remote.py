@@ -259,6 +259,9 @@ def remote_app(
             allowed_origins=[public_origin.origin],
         ),
     )
+    # `/mcp/` gets 404. Starlette would otherwise redirect it to `/mcp` with a Location built
+    # from the request's Host header, before the transport's Host check runs.
+    mcp_app.router.redirect_slashes = False
 
     async def without_event_stream(scope: Scope, receive: Receive, send: Send) -> None:
         # A stateless server never sends unprompted messages, and an idle GET event stream

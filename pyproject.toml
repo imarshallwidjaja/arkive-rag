@@ -43,7 +43,19 @@ build-backend = "uv_build"
 module-name = "arkive_rag"
 # The secret and corpus files .gitignore keeps out of Git never enter a distribution either,
 # even when one sits untracked inside the package directory.
-source-exclude = [".env", ".env.*", "*.arkive.db", "*.arkive.db.*", "*.eval.local.json"]
+source-exclude = [
+    ".env",
+    ".env.*",
+    "*.pem",
+    "*.key",
+    "*.p12",
+    "*.pfx",
+    "secrets/**",
+    ".secrets/**",
+    "*.arkive.db",
+    "*.arkive.db.*",
+    "*.eval.local.json",
+]
 
 [tool.mypy]
 python_version = "3.14"
