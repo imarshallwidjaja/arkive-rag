@@ -55,7 +55,9 @@ Guides:
 
 - [Arkive overview and team workflows](docs/overview.md)
 - [Building and serving a snapshot](docs/how-it-works.md)
-- [Serving a snapshot remotely](docs/remote-serving.md)
+- [Serving a snapshot remotely](docs/remote-serving.md). The button below deploys the token-protected remote server from this repository's Railway template. The guide covers the steps after deploying.
+
+  [![Deploy on Railway](https://railway.com/button.svg)](https://railway.com/deploy/1uJmHM)
 - [Data boundaries, security, and cost](docs/security-privacy-and-cost.md)
 - [Test results and known limits](docs/results-and-limits.md)
 

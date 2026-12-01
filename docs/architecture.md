@@ -1527,8 +1527,8 @@ both distributions: `.env`, `.env.*`, `*.pem`, `*.key`, `*.p12`, `*.pfx`,
 any depth); uv's build backend has no
 include list for module files, so another untracked file inside
 `src/arkive_rag/` would enter a wheel built from a working copy. The
-repository holds no Railway project IDs, template IDs, bucket keys, digests
-or tokens.
+repository holds no Railway project IDs, bucket keys, digests or tokens. The
+root `README.md` deploy button links the Railway template by its public code.
 
 ## Evaluation
 

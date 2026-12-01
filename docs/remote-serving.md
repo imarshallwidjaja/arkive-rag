@@ -56,13 +56,19 @@ The server writes no request log. The local `arkive-rag serve` command keeps its
 
 ## Deploying on Railway
 
-The repository holds a Dockerfile at `deploy/remote-server/Dockerfile` and nothing specific to any collection. You make a Railway template from it once, leave it unpublished, and deploy one project per collection. Collection names, bucket keys, digests and tokens live only in Railway variables, never in this repository or the template.
+The quickest path is the deploy button, which creates a new Railway project from this repository's template:
 
-An unpublished template is not listed in the Railway marketplace, but it is not private: anyone who has its link can deploy their own copy. Share the link only with people who should run the server, and keep every secret out of the template itself.
+[![Deploy on Railway](https://railway.com/button.svg)](https://railway.com/deploy/1uJmHM)
+
+The template builds the service from the `main` branch of this repository with the Dockerfile at `deploy/remote-server/Dockerfile`, and adds a bucket for the snapshot. You deploy one project per collection, then follow [Deploying a collection](#deploying-a-collection) to upload a snapshot and pin it. Collection names, bucket keys, digests and tokens live only in Railway variables, never in this repository or the template.
+
+A service deployed with the button keeps building from this repository's `main` branch, so later changes to `main` can reach your service when it rebuilds. To decide yourself which code serves your documents, eject the service into your own GitHub repository after deploying: in the service's **Settings**, under **Source**, find **Upstream Repo** and choose **Eject**.
+
+The template is linked publicly from this repository, and it holds no secrets. Every deployment generates its own token and gets its own bucket, and Railway bills each deployment to the account that deploys it. If you make your own template, never put a secret into it: anyone with a template's link can deploy a copy, even when the template is not published to the marketplace.
 
 ### Creating the template
 
-In your Railway workspace, open **Templates**, choose **New Template**, and add these resources:
+To build from your own fork or branch, make your own template instead of using the button. In your Railway workspace, open **Templates**, choose **New Template**, and add these resources:
 
 1. **A bucket.** Give it a name, for example `snapshots`, and choose its region. The region cannot change later.
 2. **A service from GitHub.** Use the repository and branch that hold this code, for example `https://github.com/<owner>/arkive-rag/tree/<branch>`.
@@ -98,10 +104,12 @@ A new bucket is empty, so the first deployment cannot start until you upload a s
    sha256sum /tmp/arkive-examples/coastal-survey-projects.arkive.db
    ```
 
-2. Deploy the template into a new Railway project. The service fails its first start with an error that names the missing setting or object. That failure is expected: nothing is served yet.
+2. Deploy the template into a new Railway project, either with the deploy button above or from your own template. The service fails its first start with an error that names the missing setting or object. That failure is expected: nothing is served yet.
 3. Upload the snapshot file to the bucket, either from the bucket's **Files** view or with any S3 client using the bucket's credentials.
 4. Set `ARKIVE_S3_KEY` to the object key you uploaded and `ARKIVE_SNAPSHOT_SHA256` to the digest from step 1, then redeploy the service.
 5. Check the deployment logs for `fetched and verified` and confirm that the healthcheck passed.
+
+The template does not set `OPENAI_API_KEY`, so a new deployment serves the offline tools only. To enable `search` and embedding-ranked drafting, add `OPENAI_API_KEY` to the service's variables and redeploy. Every embedding call is then billed to that key, as [Data sent off the server, and cost](#data-sent-off-the-server-and-cost) describes.
 
 To serve a new version of the collection, upload the new file under a new key, update both variables together, and redeploy. If the new object is missing or wrong, the new deployment fails its healthcheck. On a service without a volume, the previous deployment keeps serving until you fix it.
 
@@ -116,6 +124,18 @@ To avoid downloading the snapshot on every restart, you can attach a volume to t
 - Railway mounts volumes owned by root, so the unprivileged user cannot write to it. Railway's documented workaround is the variable `RAILWAY_RUN_UID=0`, which runs the server as root. That removes the separation the UID 10001 user gives: the server process, and anything that compromises it, then has root's rights inside the container. Weigh that against the download time you save.
 - The cache directory belongs to one server process. At startup the server deletes leftover partial downloads in it, so do not point two services, or a service and another tool, at the same directory.
 - A service with a volume cannot run replicas. Railway stops the old deployment before starting the new one, so each redeploy has a short gap, and a redeploy that fails leaves nothing serving.
+
+### Using a custom domain
+
+The service starts on a Railway domain such as `https://<your-service>.up.railway.app`. To serve it from your own host instead, for example `mcp.example.com`:
+
+1. In the service's **Settings**, add the custom domain with target port 8000.
+2. At your DNS provider, create the records Railway shows: a CNAME record from your host to the Railway target, and a `_railway-verify` TXT record.
+3. Wait until Railway shows the domain as verified and its certificate as issued. Then check that `https://mcp.example.com/healthz` answers `ok`. Do not change `ARKIVE_PUBLIC_URL` before this check passes, because the change cuts off clients that use the Railway domain.
+4. Set `ARKIVE_PUBLIC_URL` to `https://mcp.example.com` and redeploy the service.
+5. Change the `url` in each assistant's configuration to `https://mcp.example.com/mcp`, and confirm that an authenticated request works, for example by having the assistant list the tools.
+
+The server answers only the host in `ARKIVE_PUBLIC_URL`. After the change, an authenticated MCP request (a `POST` to `/mcp` with a valid token) addressed to the `up.railway.app` domain gets `421 Misdirected Request`. A request without a valid token gets `401 Unauthorized` instead, because the token check runs first. `/healthz` still answers on any host, and Railway's healthcheck relies on that.
 
 ### Connecting an assistant
 
@@ -135,6 +155,8 @@ Copy the token from the service's variables and give it to the assistant through
   }
 }
 ```
+
+OpenCode resolves `{env:ARKIVE_MCP_TOKEN}` from the environment of the OpenCode process. When OpenCode runs as a background service, set the variable in that service's environment, because a value exported in your shell does not reach it. A password manager's run command can also supply the variable, but only to the process it starts. When OpenCode runs as a background service, the run command has to start that service, or the service's environment must hold the variable. Wrapping only a client that connects to an already-running service does not pass the token.
 
 The server has no OAuth sign-in, so turn off any OAuth discovery the client attempts. To revoke access, change `ARKIVE_MCP_TOKEN` on the service and redeploy; every client then needs the new token.
 

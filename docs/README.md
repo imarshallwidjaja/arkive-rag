@@ -14,7 +14,7 @@ Start here if you are deciding whether to use Arkive, running it for a team, or 
 | --- | --- |
 | [Arkive overview and team workflows](overview.md) | Why a raw folder is hard for an assistant to use, how a team prepares a collection, the two everyday workflows, and a worked example. |
 | [Building and serving a snapshot](how-it-works.md) | What the build does to each document, and what the server lets an assistant do. |
-| [Serving a snapshot remotely](remote-serving.md) | How the token-protected remote server downloads and checks a pinned snapshot, how to deploy it on Railway from an unpublished template, and what it sends off the server. |
+| [Serving a snapshot remotely](remote-serving.md) | How the token-protected remote server downloads and checks a pinned snapshot, how to deploy it on Railway with the deploy button or your own template, and what it sends off the server. |
 | [Data boundaries, security, and cost](security-privacy-and-cost.md) | What is sent to OpenAI and when, the file and network safeguards, spending limits, and measured costs. |
 | [Test results and known limits](results-and-limits.md) | How Arkive was tested, what the tests found, and where Arkive does not help. |
 
