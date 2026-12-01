@@ -1,0 +1,8 @@
+# Allowlist: a build context holds only what the package build needs, never .env files,
+# snapshots, eval packs, notes, .hive state or Git metadata. The package is one flat module
+# directory, so only its top-level Python files are admitted; `*` does not cross `/`.
+*
+!pyproject.toml
+!uv.lock
+!README.md
+!src/arkive_rag/*.py

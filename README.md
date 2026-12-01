@@ -55,6 +55,7 @@ Guides:
 
 - [Arkive overview and team workflows](docs/overview.md)
 - [Building and serving a snapshot](docs/how-it-works.md)
+- [Serving a snapshot remotely](docs/remote-serving.md)
 - [Data boundaries, security, and cost](docs/security-privacy-and-cost.md)
 - [Test results and known limits](docs/results-and-limits.md)
 

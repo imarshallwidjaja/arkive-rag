@@ -38,6 +38,7 @@ The sections below follow the data:
 | [Private corpus and eval versioning](#private-corpus-and-eval-versioning) | Where private documents, packs and snapshots are kept. |
 | [Retrieval](#retrieval) and [Drafting packet](#drafting-packet) | Filters, version scope, ranking, read tools and packet assembly. |
 | [MCP server](#mcp-server) | Tool signatures, error messages, transport safety and server instructions. |
+| [Remote serving](#remote-serving) | The authenticated HTTP entry point, the pinned snapshot download and the deployment image. |
 | [Evaluation](#evaluation), [Example corpora](#example-corpora) and [OpenCode check](#opencode-check) | The eval pack format, the three evaluation layers, the public collections and the live client check. |
 | [Verification](#verification) | The repository's check commands. |
 
@@ -53,9 +54,11 @@ The sections below follow the data:
 | `passages.py` | Text passages, with no I/O: what a unit of section Markdown is (`standing_units`), what an aside (a visual transcript or an annotation) is and its removal (`without_asides`), the one GFM table parser and renderer (`split_table_cells`, `tables`, `render_table`, `abridge_tables`), word 4-gram `shingles` and `containment` with their thresholds, and which units of a corpus recur (`recurring_units`, over plain `TextDocument` records). Induction, the drafting packet and the evaluation harness all measure text with it. |
 | `snapshot.py` | The SQLite schema, the atomic writer, and `TopicSnapshot`, the read-only query surface (facet filters, hybrid search, grep, sections, pages, glossary lookup, document pages and the drafting packet). |
 | `server.py` | `TopicCatalog` (open snapshots keyed by topic), the eleven MCP tools and the server instructions. |
-| `cli.py` | The `arkive-rag` command. It is the only package module that reads `.env` and constructs `OpenAIGateway`; the evaluation harness in `evals/` does the same for its own runs. |
+| `cli.py` | The `arkive-rag` command. It is the only package module that reads `.env` and constructs `OpenAIGateway` (through `query_embedder_for`, which `remote` reuses); the evaluation harness in `evals/` does the same for its own runs. |
+| `pinned_snapshot.py` | `prepare_pinned_snapshot`: one object, pinned by its SHA-256, streamed through the narrow `ObjectStore` protocol into a digest-named file with the byte limit, length and digest checks, and verified cache reuse. It makes no network call itself. |
+| `remote.py` | The `arkive-rag-remote` command: environment settings (`RemoteSettings`), the botocore `S3ObjectStore`, the `BearerGate` ASGI gate and `remote_app`, and `serve_remote`, which opens the catalog before the listener starts. It never reads `.env`. |
 
-Dependencies point one way: `cli` → `server` → `snapshot`, and `cli` →
+Dependencies point one way: `remote` → `cli`, `server` and `pinned_snapshot`; `cli` → `server` → `snapshot`, and `cli` →
 `compiler` → `induction` → `llm`, with `induction` → `passages` and `snapshot` →
 `passages`; every module uses `models`, and `passages` imports nothing else of
 the package. `snapshot` and `server` import neither `compiler`, `induction` nor
@@ -1382,9 +1385,16 @@ and for drafting, `prepare_draft` with the
 user's full inputs, following the packet's guidance and reading omitted
 sections with `read_section`.
 
-Over `streamable-http` the server has no authentication, so `serve` refuses a
+Over `streamable-http`, `arkive-rag serve` has no authentication, so it refuses a
 host other than `127.0.0.1`, `localhost` or `::1` unless `--allow-nonlocal` is
-given. The server reports the package version to clients.
+given; [remote serving](#remote-serving) is the authenticated alternative. It
+runs the SDK's stateful transport with `json_response=True`: each POST is
+answered with one JSON body, because the MCP SDK client (`mcp` 2.3.0) refuses
+a server-sent event over 1 MiB and a `view_page` image can exceed that once
+base64-encoded. The 2025-era `GET /mcp` stream and 2026-07-28
+`subscriptions/listen` stay server-sent events, so change notifications still
+reach clients; no tool sends progress or log notifications during a call. The
+server reports the package version to clients.
 
 `search` needs `OPENAI_API_KEY` in the server environment and all served
 snapshots must share one embedding model and dimension. Without a key the
@@ -1395,6 +1405,130 @@ The CLI's `search` and `grep` take repeated `--filter FACET=VALUE`; naming a
 facet twice is a usage error, because each facet takes one value. They also
 take `--type` and `--versions current|all`, and print the `SearchResult` or
 `GrepResult` as JSON.
+
+## Remote serving
+
+`arkive-rag-remote` (installed with the `remote` extra, which adds the pinned
+`botocore`) serves one snapshot over streamable HTTP for clients on other hosts.
+`arkive-rag serve` and its `--allow-nonlocal` guard are unchanged. The
+operator guide is [Serving a snapshot remotely](remote-serving.md).
+
+Startup, in `serve_remote`:
+
+1. `RemoteSettings.from_environ` reads `os.environ` only (no `.env`). It
+   requires `ARKIVE_MCP_TOKEN` (at least `MIN_TOKEN_CHARS` = 32 printable ASCII
+   characters, no spaces), `ARKIVE_PUBLIC_URL` and `ARKIVE_S3_ENDPOINT` as
+   `https://` origins (`_https_origin`: a lowercase host or bracketed IPv6
+   address and an optional port 1-65535, with no userinfo, path other than
+   `/`, query or fragment; a refusal names the variable and never echoes the
+   value; the accepted value is kept as clients write `Host` and `Origin`,
+   with the port as a plain number and omitted when it is 443),
+   `ARKIVE_S3_REGION`,
+   `ARKIVE_S3_BUCKET`, `ARKIVE_S3_KEY`, the two S3 keys and a lowercase hex
+   `ARKIVE_SNAPSHOT_SHA256`. Optional: `ARKIVE_S3_ADDRESSING_STYLE`
+   (`virtual`|`path`), `ARKIVE_SNAPSHOT_DIR`, `ARKIVE_SNAPSHOT_MAX_BYTES`
+   (default 1 GiB) and `PORT` (default 8000), each 1-18 ASCII digits parsed
+   once. Secrets are excluded from `repr`.
+2. `S3ObjectStore.connect` builds a botocore client from the given endpoint and
+   keys only: profile, config file and credentials file are blanked, so no AWS
+   profile, shared file or instance role is consulted. Timeouts are 10 s
+   connect and 60 s read, with botocore standard retries (`max_attempts=3`,
+   which botocore counts as retries: at most four attempts per request). A
+   client setup failure becomes an `ArkiveError` naming the endpoint and
+   region settings and the exception type. Store errors become
+   `SnapshotFetchError` without their cause chain or message
+   (`_storage_failure`): a known S3 error code (`NoSuchKey`, `NoSuchBucket`,
+   `AccessDenied`, `InvalidAccessKeyId`, `SignatureDoesNotMatch`) by name, any
+   other code by HTTP status, and connection, TLS and timeout failures by
+   category, because botocore messages quote endpoint URLs and service text.
+3. `prepare_pinned_snapshot` removes leftover `.arkive-download-*.partial`
+   files, then reuses `<sha256>.arkive.db` in the directory only if it is a
+   regular file (not a symlink) within the byte limit whose SHA-256 still
+   matches. A regular file that fails the check is deleted and fetched again.
+   Any other entry at that name (a symlink, directory or special file) stops
+   startup with `SnapshotFetchError` and is left in place. A fetch streams into a `mkstemp` (0600) file in the same
+   directory, refuses a declared length or a running byte count above the
+   limit, requires the received count to equal the declared length and the
+   digest to equal the pin, fsyncs, renames into place and fsyncs the
+   directory. Any failure removes the partial file. Without
+   `ARKIVE_SNAPSHOT_DIR` the directory is a temporary one removed on exit.
+4. `TopicCatalog` opens the file with `TopicSnapshot.open`, the same integrity
+   check as local serving, and only then is the listener started (uvicorn on
+   `0.0.0.0:$PORT`, lifespan on, no access log, no proxy headers, no server
+   header).
+
+`main` prints an `ArkiveError` message and exits 1. Startup messages name no
+local path: a `SnapshotIntegrityError` is reported as one fixed sentence,
+because its message quotes the path and values read from the snapshot's
+tables, and `arkive-rag inspect` on a copy gives the details. Any other
+exception prints only its type, with no traceback.
+
+Request handling, in `remote_app`:
+
+- `BearerGate` is a pure ASGI wrapper around the whole application. `GET
+  /healthz` (exact method and path, any Host) returns `ok`. Every other
+  request needs exactly one `Authorization: Bearer <token>` header, compared
+  with `hmac.compare_digest`; otherwise it gets `401` with `WWW-Authenticate:
+  Bearer` before its body is read. Query-string tokens are ignored.
+  Non-HTTP scopes are closed.
+- At most `RequestLimits.max_in_flight` (8) authenticated requests run at
+  once; the next gets `503` with `Retry-After: 1`.
+- Inside the gate, the SDK's streamable HTTP app runs at `/mcp` with
+  `stateless_http=True`, `json_response=True`,
+  `max_request_body_size=RequestLimits.max_request_bytes` (1 MiB, enforced
+  while streaming, `413`) and DNS-rebinding protection allowing only the
+  public host (`421` otherwise) and origin (`403` otherwise). `GET /mcp` gets
+  `405`, because a stateless server sends no unprompted messages and an idle
+  event stream would hold an in-flight slot. The app's router has
+  `redirect_slashes` turned off, so `/mcp/` gets `404`: Starlette's redirect
+  would build its `Location` from the request's `Host` header before the
+  transport's Host check runs.
+- `serve_remote` builds the server with
+  `create_mcp_server(..., change_notifications=False)`, which passes
+  `subscriptions=False` to the SDK's `MCPServer` (available from `mcp`
+  2.3.0). A 2026-07-28 client therefore sees no `listChanged` or `subscribe`
+  capability, and `subscriptions/listen` gets JSON-RPC `-32601` (Method not
+  found) instead of an event stream. The catalog never changes while
+  serving, so there is nothing to notify. `arkive-rag serve` and the
+  evaluation harness keep the SDK default.
+
+The query embedder is `query_embedder_for`, as in `arkive-rag serve`, so
+`search` and `prepare_draft` embed query text only when `OPENAI_API_KEY` is
+set in the service environment. The bearer token is the only authority: every
+holder can read the whole catalog and, with a key set, start embedding calls
+billed to it. Serving sets no spend limit; `RequestLimits` bounds only
+concurrency and body size.
+
+Logging, in `main`: the root logger gets one `remote_log_handler` on stderr at
+INFO, and Python warnings are captured into logging. Its
+`WithholdDependencyMessages` filter passes records from `arkive_rag` loggers
+unchanged and replaces every other record of WARNING or above with
+`<LEVEL> <logger>: message withheld (<exception type>)`, dropping lower
+dependency records. The SDK logs tool error text and rejected `Host` and
+`Origin` values, and exception messages can quote URLs or request content.
+uvicorn runs with `log_config=None`, so its records reach the same handler;
+`run_uvicorn` logs the port itself. An `ArkiveError` prints `error: <message>`;
+any other exception prints only its type, with no traceback. Authenticated
+clients still receive tool error text in their responses. Local
+`arkive-rag serve` logging is unchanged.
+
+`deploy/remote-server/Dockerfile` builds with digest-pinned `uv` and
+`python:3.14-slim-trixie` images, installs the locked package with the
+`remote` extra and no dev group, and runs as UID 10001. The root
+`.dockerignore` is an allowlist of `pyproject.toml`, `uv.lock`, `README.md`
+and `src/arkive_rag/*.py` (the package is one flat module directory), and the
+Dockerfile copies only those files. Documented builds use a tracked-only
+context (`git archive HEAD | docker build -f deploy/remote-server/Dockerfile -`),
+and Railway builds from the Git branch. `[tool.uv.build-backend]
+source-exclude` keeps the secret and corpus patterns `.gitignore` lists out of
+both distributions: `.env`, `.env.*`, `*.pem`, `*.key`, `*.p12`, `*.pfx`,
+`secrets/**`, `.secrets/**`, `*.arkive.db`, `*.arkive.db.*` and
+`*.eval.local.json` (uv's globs need `/**` to match a directory's contents at
+any depth); uv's build backend has no
+include list for module files, so another untracked file inside
+`src/arkive_rag/` would enter a wheel built from a working copy. The
+repository holds no Railway project IDs, template IDs, bucket keys, digests
+or tokens.
 
 ## Evaluation
 
