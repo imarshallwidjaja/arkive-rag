@@ -758,9 +758,30 @@ note verbatim. No step caps how many deliverable types a corpus has.
    page, and is cited where it occurs as a whole word, through an alias, or
    repaired as before. So `km` plus superscript 2 never holds `km`, `CO` plus
    subscript 2 is no word of letters, and plain digits are never references.
-   Two notes numbered alike on one page cannot be told apart. The occurrence
-   snippets in the request still use plain whole-word matches. A rejected
-   citation normally tells the writer to cite where the term occurs or to
+   Two notes numbered alike on one page cannot be told apart. Japanese writes
+   no spaces between words, so a Japanese form (two or more Han or kana
+   characters) that neither rule matches may still occur where both of its
+   edges have grammatical evidence. One edge has a space, punctuation or
+   another character that is no letter or digit beside it, or the section
+   edge. The other has one of those, or one of three kinds of evidence. A
+   closing particle (`は`, `を`, `へ`, `の`, `が`, `に`, `で`, `と` or `も`),
+   or two such particles in a row (`での`), may follow a form that ends in
+   Han or katakana when no hiragana follows them, because a particle's kana
+   can start a kana word (`のこぎり`). An opening particle may precede a form
+   that starts in Han or katakana when a Han or katakana character precedes
+   the particle, because a particle's kana can end a kana word (`こども`).
+   `等` (etc.) may follow a form that ends in katakana when `・` or `、`
+   precedes the form and a closing parenthesis follows `等`, as in a
+   parenthesised list; after Han, `等` can end a word (`不平等`). A form that
+   ends right at a footnote reference may also follow an opening particle
+   inside the same prose piece; for this rule the piece start is never an
+   edge, because a piece may be cut inside a word. This is no word
+   segmentation, and recall is limited: a form between two particles, or next
+   to Han, other kana, a Latin letter or a digit, stays unmatched, and so does
+   a form before a real particle followed by hiragana (`をお選び`). The
+   occurrence snippets in the request and the check for another term's form
+   in a quote still use plain whole-word matches. A rejected citation
+   normally tells the writer to cite where the term occurs or to
    publish the form used there as an alias. In two cases it instead names up
    to three sections where the entry may cite the term, each with a
    160-character excerpt: when the term's quote in the cited section uses a

@@ -1941,6 +1941,10 @@ def test_a_repair_names_the_owned_alias_an_entry_must_publish_to_cite_a_section(
         ("saline crust", "a saline crust\u2075", "\u2075", (3, 3), False),
         # A piece across two pages gives no page to bind the reference to.
         ("saline crust", "a saline crust\u2075", "\u2075", (2, 3), False),
+        # A Japanese form after a particle ends at its reference; after a Han prefix it is
+        # part of a longer compound.
+        ("水位計", "毎朝の水位計\u2075", "\u2075", (2, 2), True),
+        ("水位計", "毎朝水位計\u2075", "\u2075", (2, 2), False),
     ],
 )
 def test_only_a_superscript_with_its_footnote_on_the_same_page_ends_a_word(
@@ -2018,6 +2022,105 @@ def test_a_footnote_binds_only_references_of_its_own_document_and_page() -> None
     view = view_of(("p1/c.pdf", two_copies))
     assert view.term_match(sec("p1/c.pdf", 1), "saline crust") is not None
     assert view.term_match(sec("p1/c.pdf", 1), "salt pan") is None
+
+
+@pytest.mark.parametrize(
+    ("form", "text", "occurs"),
+    [
+        # A delimiter on one edge and a particle on the other: after the form, a particle not
+        # followed by kana (or by a second particle that is not); before it, a particle after a
+        # Han or katakana character.
+        ("水位計", "● 水位計は毎朝確認する。", True),
+        ("水位計", "毎朝、水位計を確認する。", True),
+        ("水位計", "## 水位計の設置", True),
+        ("水位計", "「水位計は」", True),
+        ("水位計", "| 水位計で計測 |", True),
+        ("ポンプ", "| ポンプでの運転 |", True),
+        ("水位計", "交換後の水位計。", True),
+        ("水位計", "ポンプの水位計。", True),
+        # A parenthesised list whose katakana item closes with `等` (etc.); NFKC folds the
+        # full-width brackets.
+        ("ホース", "部品\uff08継手・ホース等\uff09を点検する。", True),
+        ("ホース", "部品\uff08継手、ホース等\uff09を点検する。", True),
+        # A compound: a Han or katakana neighbour, or kana that are no particle.
+        ("水位計", "高水位計は毎朝確認する。", False),
+        ("水位計", "● 水位計室は施錠する。", False),
+        ("ポンプ", "● ハンドポンプを使う。", False),
+        ("ポンプ", "● 使い捨てポンプを使う。", False),
+        # Kana after a particle may continue a word that the particle's kana starts
+        # (`のこぎり`, `へら`, `もり`), and a particle after kana may end a kana word
+        # (`はと`, `こども`).
+        ("電動", "● 電動のこぎり。", False),
+        ("ゴム", "● ゴムへら。", False),
+        ("見積", "● 見積もりを出す。", False),
+        ("麦茶", "● はと麦茶。", False),
+        ("食堂", "● こども食堂。", False),
+        ("水位計", "の水位計。", False),
+        # Particles on both edges give no delimiter.
+        ("水位計", "毎朝の水位計は正確だ。", False),
+        # `等` after a Han form edge may end a word (`不平等`, `最上等`); outside a
+        # parenthesised list, or continuing a word, it is no enumeration suffix.
+        ("不平", "格差・不平等。", False),
+        ("最上", "評価\uff1a最上等。", False),
+        ("排水管", "部品\uff08継手・排水管等\uff09", False),
+        ("ホース", "継手・ホース等。", False),
+        ("ホース", "部品\uff08継手・ホース等級\uff09", False),
+        # Latin or digits beside the form, with no grammatical context.
+        ("ポンプ", "● DCポンプを使う。", False),
+        ("ポンプ", "● ポンプ2を使う。", False),
+        ("pump", "● pumpを使う。", False),
+        # One character, or a kana edge beside the particle.
+        ("管", "● 管は細い。", False),
+        ("たまねぎ", "● たまねぎを切る。", False),
+        # English stays whole-word.
+        ("crust", "a saline crusty plain", False),
+        ("crust", "a saline crust, then", True),
+    ],
+)
+def test_a_japanese_form_occurs_only_with_grammatical_evidence_at_both_edges(
+    form: str, text: str, occurs: bool
+) -> None:
+    view = view_of(("p1/note.md", reading([text])))
+    assert (view.term_match(sec("p1/note.md", 1), form) is not None) is occurs
+
+
+def test_a_japanese_form_at_a_footnote_reference_needs_its_left_edge_inside_the_piece() -> None:
+    # The prose splitter may cut a piece inside a compound (`高|水位計`), so a piece start is
+    # no word edge; only the form ending at the verified reference counts.
+    def cut(first: str, second: str) -> CorpusView:
+        doc = pinned_reading([[(first, 2, 2), (f"{second}\n\n\u2075 補足。", 2, 2)]], [])
+        (section,) = doc.sections
+        whole = section.model_copy(update={"markdown": f"{first}{second}\n\n\u2075 補足。"})
+        return view_of(("p1/cut.pdf", doc.model_copy(update={"sections": (whole,)})))
+
+    fabricated = cut("測定は高", "水位計は点検記録\u2075、毎朝確認する。")
+    assert fabricated.term_match(sec("p1/cut.pdf", 1), "水位計") is None
+    later = cut("測定は高", "水位計は高精度の水位計\u2075。")
+    match = later.term_match(sec("p1/cut.pdf", 1), "水位計")
+    assert match is not None
+    assert match.end() == len(match.string)
+
+
+def test_a_japanese_term_is_cited_where_a_particle_closes_it_and_its_prompt_is_unchanged() -> None:
+    def observed(quote: str) -> TermObservation:
+        return TermObservation(
+            term="水位計", kind="concept", aliases=(), quote=quote, defines=False, section_ordinal=1
+        )
+
+    view = view_of(
+        ("p1/a.md", reading(["● 水位計は毎朝確認する。"], [observed("水位計は毎朝確認する")])),
+        ("p2/b.md", reading(["札には「水位計は」とある。"], [observed("「水位計は」")])),
+        ("p3/c.md", reading(["高水位計は施錠する。"])),
+        ("p4/d.md", reading(["倉庫には予備の水位計。"])),
+    )
+    a, b, c, d = (sec(p, 1) for p in ("p1/a.md", "p2/b.md", "p3/c.md", "p4/d.md"))
+    (cluster,) = term_clusters(view)
+    # Occurrence snippets keep plain whole-word matches, so the request is unchanged.
+    assert cluster.occurrences == ()
+
+    assert check_citations(view, "水位計", a, b, d).rejections == ()
+    (rejection,) = check_citations(view, "水位計", a, c).rejections
+    assert rejection.startswith(f"{c} contains neither '水位計'")
 
 
 def test_a_citation_of_a_quote_using_another_terms_form_names_both_terms_citable_sections() -> None:

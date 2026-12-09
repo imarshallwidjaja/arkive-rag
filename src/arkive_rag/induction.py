@@ -203,6 +203,19 @@ _NAME_WORD = re.compile(r"[^\W\d_]{2,}")
 _SUPERSCRIPT_DIGITS = "\u2070\u00b9\u00b2\u00b3\u2074-\u2079"
 _FOOTNOTE_REFERENCE = re.compile(rf"(?<![{_SUPERSCRIPT_DIGITS}])[{_SUPERSCRIPT_DIGITS}]+(?!\w)")
 _FOOTNOTE = re.compile(rf"(?m)^[ \t]*([{_SUPERSCRIPT_DIGITS}]+)[ \t]+\S")
+_WORD_CHARACTER = re.compile(r"\w")
+# Japanese scripts after NFKC folding (`_japanese_form_match`): Han with the iteration mark
+# `々`, katakana with the prolonged sound mark but without the middle dot `・`, and hiragana.
+_KATAKANA_RANGES = r"\u30a1-\u30fa\u30fc-\u30ff\u31f0-\u31ff"
+_KATAKANA = re.compile(f"[{_KATAKANA_RANGES}]")
+_HAN_OR_KATAKANA = re.compile(
+    rf"[\u3005\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U0003134f{_KATAKANA_RANGES}]"
+)
+_HIRAGANA = re.compile(r"[\u3041-\u3096\u309d-\u309f]")
+_JAPANESE_FORM = re.compile(f"(?:{_HAN_OR_KATAKANA.pattern}|{_HIRAGANA.pattern}){{2,}}")
+# One-kana particles that mark a noun phrase's role or link it to the next noun.
+_PARTICLES = frozenset("はをへのがにでとも")
+_ENUMERATION_SEPARATORS = frozenset("・、")
 
 
 # Validate and retry.
@@ -386,11 +399,19 @@ class CorpusView:
 
     def term_match(self, section_id: str, form: str) -> re.Match[str] | None:
         """The first whole-word occurrence of the folded `form` in a citable section, or the
-        form ending right before a footnote reference (`clay` + superscript 5 holds `clay`)."""
+        form ending right before a footnote reference (`clay` + superscript 5 holds `clay`);
+        failing both, a Japanese form with grammatical edges (`_japanese_form_match`), in the
+        section or ending right before a footnote reference."""
         found = _find_form(self.folded_sections[section_id], form)
         if found is None and section_id in self.footnoted:
             ending = re.compile(rf"(?<!\w){re.escape(form)}$")
             found = next(filter(None, map(ending.search, self.footnoted[section_id])), None)
+        if found is None and _JAPANESE_FORM.fullmatch(form):
+            found = _japanese_form_match(self.folded_sections[section_id], form)
+            prefixes = self.footnoted.get(section_id, ())
+            found = found or next(
+                filter(None, (_japanese_form_at_reference(p, form) for p in prefixes)), None
+            )
         return found
 
     def folders(self) -> tuple[str, ...]:
@@ -1940,6 +1961,78 @@ class WriteGlossary:
 def _find_form(folded_text: str, form: str) -> re.Match[str] | None:
     """The first whole-word occurrence of `form` in `folded_text`; both are folded."""
     return re.search(rf"(?<!\w){re.escape(form)}(?!\w)", folded_text)
+
+
+def _japanese_form_match(folded_text: str, form: str) -> re.Match[str] | None:
+    """The first occurrence of a Japanese `form` (`_JAPANESE_FORM`) in `folded_text` whose two
+    edges are justified, though kana beside it defeat `_find_form`.
+
+    One edge is a delimiter: no letter or digit beside it, or the text edge. The other is a
+    delimiter, a particle that `_closes` or `_opens` the form, or `等` (etc.) closing a katakana
+    item of a parenthesised list (`・ホース等)`). A Han form edge before `等` may be part of a
+    word (`不平等`), so a Han item is never matched there.
+
+    This is no word segmentation. A particle's kana may start or end a kana word, so no
+    hiragana may follow a closing particle and a Han or katakana character must precede an
+    opening one; a real particle before hiragana stays unmatched (`水位計をお選び`). A form
+    between two particles, or joined to a Han character, other kana, a Latin letter or a
+    digit, also stays unmatched.
+    """
+    for match in re.finditer(re.escape(form), folded_text):
+        start, end = match.span()
+        before, after = folded_text[start - 1 : start], folded_text[end : end + 1]
+        enumerated = (
+            before in _ENUMERATION_SEPARATORS
+            and folded_text[end : end + 2] == "等)"
+            and _KATAKANA.fullmatch(form[-1]) is not None
+        )
+        closes = enumerated or _closes(folded_text, end, form)
+        if _is_delimiter(before) and (_is_delimiter(after) or closes):
+            return match
+        if _is_delimiter(after) and _opens(folded_text, start, form):
+            return match
+    return None
+
+
+def _japanese_form_at_reference(prefix: str, form: str) -> re.Match[str] | None:
+    """A Japanese `form` ending a footnote prefix (`footnoted_prefixes`), so ending right
+    before a verified reference, after a particle that `_opens` it. A prefix starts where a
+    piece starts, which may cut a word, so its start is no edge and its interior is left to
+    the section text."""
+    start = len(prefix) - len(form)
+    if prefix.endswith(form) and _opens(prefix, start, form):
+        return re.compile(re.escape(form)).match(prefix, start)
+    return None
+
+
+def _opens(text: str, start: int, form: str) -> bool:
+    """Whether the particle before `start` opens a form starting in Han or katakana: a Han or
+    katakana character precedes the particle, so it ends no kana word (`はと`, `こども`)."""
+    return (
+        start >= 2
+        and text[start - 1] in _PARTICLES
+        and _HAN_OR_KATAKANA.fullmatch(text[start - 2]) is not None
+        and _HAN_OR_KATAKANA.fullmatch(form[0]) is not None
+    )
+
+
+def _closes(text: str, end: int, form: str) -> bool:
+    """Whether a particle at `end` closes a form ending in Han or katakana: no hiragana follows
+    it, or a second particle after it, since hiragana might continue a word that the
+    particle's kana starts (`のこぎり`, `へら`)."""
+    particles = 0
+    while particles < 2 and text[end + particles : end + particles + 1] in _PARTICLES:
+        particles += 1
+    return (
+        particles > 0
+        and _HIRAGANA.fullmatch(text[end + particles : end + particles + 1]) is None
+        and _HAN_OR_KATAKANA.fullmatch(form[-1]) is not None
+    )
+
+
+def _is_delimiter(neighbour: str) -> bool:
+    """Whether a character beside a form, or the empty text edge, ends a word there."""
+    return _WORD_CHARACTER.match(neighbour) is None
 
 
 def canonical_aliases(term: str, forms: Sequence[str]) -> tuple[str, ...]:
