@@ -19,6 +19,8 @@ Arkive sends document content to OpenAI only while it builds a snapshot. After t
 
 The AI assistant that calls Arkive is a separate program. It sends the tool results it receives to whatever model it uses, under that assistant's own data terms.
 
+When you attach a public GitHub skill, Arkive requests the repository ref, tree and selected files from GitHub at startup. Any assistant with access to the MCP server can read every attached file, including supporting files that the instructions do not mention.
+
 ## Safeguards
 
 - **Read-only serving.** The server opens each snapshot read-only and checks its structure and citations on startup. No tool can change a snapshot.

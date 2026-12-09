@@ -2,7 +2,7 @@
 
 `arkive-rag-remote` serves one snapshot over HTTPS to AI assistants on other machines. At startup it downloads the snapshot from S3-compatible object storage, checks that the file is exactly the one you pinned by its SHA-256 digest, and opens it. Only then does it start accepting connections. Every request except a health check must carry a secret bearer token.
 
-This page explains how the remote server behaves, how to deploy it on Railway from a template, and what it costs in data and money. [Building and serving a snapshot](how-it-works.md) covers the local `arkive-rag serve` command, which is unchanged.
+This page explains how the remote server behaves, how to deploy it on Railway from a template, and what it costs in data and money. [Building and serving a snapshot](how-it-works.md) covers the local `arkive-rag serve` command.
 
 ## How the remote server works
 
@@ -21,6 +21,7 @@ The same eleven tools are served as by `arkive-rag serve`. The server keeps no p
 Unlike the local server, which runs on your own machine, the remote server has hosting costs. Railway, or another container host, bills the running service, the bucket's stored bytes and any volume under its own pricing.
 
 - **Object storage.** The server downloads the snapshot at startup, or reads only the cached copy when it still matches. When a storage request fails with a transient error, such as a timeout or a server error, the storage client retries it up to three times, so a request makes at most four attempts. Railway does not charge for bucket egress; check your provider's terms if you use another one.
+- **GitHub.** When you attach skills, GitHub receives anonymous requests for the configured public repository refs, trees and files at startup. The requests contain no snapshot content, assistant requests, service token or bucket credentials.
 - **OpenAI.** Nothing is sent unless you set `OPENAI_API_KEY` on the service. With a key, the server sends the text of each `search` query and the start of the project notes given to `prepare_draft` to OpenAI to compute embeddings, exactly as the local server does. Each such call is billed to that key, whoever makes it. The server sets no spending limit on these calls. Without a key, `search` returns an error that names the offline tools, and drafting ranks past work by keywords alone.
 - **Assistants.** Tool results go to whichever assistant holds the token, and from there to the model that assistant uses.
 
@@ -41,12 +42,37 @@ The token is the only access control. Anyone with it can read the whole snapshot
 | `ARKIVE_S3_ADDRESSING_STYLE` | No | `virtual` (default) or `path`, as your storage provider requires. |
 | `ARKIVE_SNAPSHOT_DIR` | No | An existing directory, such as a mounted volume, to keep the verified snapshot between restarts. Only one server process may use it at a time. |
 | `ARKIVE_SNAPSHOT_MAX_BYTES` | No | The largest snapshot the server accepts. The default is 1 GiB (1073741824 bytes). |
+| `ARKIVE_SKILL_URLS` | No | A JSON array of public GitHub skill URLs. Omit or set to `[]` to serve no skills. |
 | `PORT` | No | The port to listen on. The default is 8000. Railway sets it for you. |
 | `OPENAI_API_KEY` | No | Enables `search` and embedding-ranked drafting, with the data flow described above. |
 
 Pass secrets as environment variables, never as command-line arguments, which other processes on a host can read.
 
 A setting that fails these checks stops the server with an error that names the variable but does not repeat its value, because a malformed URL may contain credentials.
+
+### Attaching skills from GitHub
+
+Set `ARKIVE_SKILL_URLS` on the service, for example:
+
+```json
+["https://github.com/<owner>/<repo>/tree/main/.apm%2Fskills%2Fsurvey-notes", "https://raw.githubusercontent.com/<owner>/<repo>/main/skills/field-review/SKILL.md"]
+```
+
+Each entry is a public GitHub link to a skill folder or to its `SKILL.md`. These forms are accepted:
+
+- A folder link, `https://github.com/<owner>/<repo>/tree/<ref>/<folder>`. `tree/<ref>` alone attaches a skill at the repository root.
+- A `SKILL.md` link through `blob/<ref>/` or `raw/<ref>/` on `github.com`, as GitHub's **Raw** button produces.
+- A `SKILL.md` link on `raw.githubusercontent.com`.
+
+Every form attaches the whole folder that holds `SKILL.md`. The service only reads the owner, repository, ref and folder from the link, then fetches from GitHub's API and raw file host itself, so redirects and other hosts play no part. Local directories are available only through the local `serve --skill` option.
+
+The ref is the single path segment after `tree/`, `blob/` or `raw/`, or after an explicit `refs/heads/` or `refs/tags/`. It may contain characters such as `+`, written literally or percent-encoded, but not `/`. For a branch whose name contains `/`, use the commit SHA. A bare 40-digit hexadecimal ref is a commit pin, and the service refuses to start if GitHub resolves it to anything else. Use `refs/heads/<name>` or `refs/tags/<name>` to select a branch or tag explicitly, including one whose name looks like a SHA. Each link resolves its own ref, so a tag link and a bare link of the same name can select different commits.
+
+The service resolves each ref to a commit once at startup and logs the commit SHA it serves. Every read until the next start returns those files. A plain restart resolves the same configured URLs again, so a branch link picks up new commits and a SHA link does not change. To roll back, change the URL's ref to the earlier commit SHA, apply the changed variable and redeploy. On Railway, a changed variable takes effect only once you deploy it. Skill URIs stay the same across versions.
+
+The skills load before the health check answers. Railway moves traffic to a new deployment only after its health check passes. So on a service that uses `/healthz` as its health check and has no volume, a skill that fails to load in a new deployment leaves the previous deployment serving. A restart replaces the running process in place, so a skill that fails to load during a restart can interrupt service. An unavailable file, invalid skill metadata, a GitHub rate limit or an incomplete tree stops the new process. GitHub transfers share a deadline that fits inside Railway's default health check wait. [The architecture reference](architecture.md#attached-skill-resources) gives that deadline and the size limits.
+
+Attach only a repository you trust, and prefer a SHA link to a commit you have reviewed. Arkive serves every regular file in the folder, including hidden files and files that `SKILL.md` does not mention. It never runs them, but an assistant that loads the skill may act on its instructions or run its scripts.
 
 ## Logs
 
@@ -86,6 +112,7 @@ ARKIVE_S3_ACCESS_KEY_ID=${{snapshots.ACCESS_KEY_ID}}
 ARKIVE_S3_SECRET_ACCESS_KEY=${{snapshots.SECRET_ACCESS_KEY}}
 ARKIVE_S3_KEY=
 ARKIVE_SNAPSHOT_SHA256=
+ARKIVE_SKILL_URLS=[]
 ```
 
 Leave `ARKIVE_S3_KEY` and `ARKIVE_SNAPSHOT_SHA256` empty in the template, so every deployment supplies its own. `secret(64, "abcdef0123456789")` generates a new 256-bit hexadecimal token for each deployment. Choose **Create Template** and do not publish it to the marketplace.
@@ -143,11 +170,13 @@ Copy the token from the service's variables and give it to the assistant through
 
 ```jsonc
 {
+  "experimental": { "mcp_skills": true },
   "mcp": {
     "servers": {
       "arkive": {
         "type": "remote",
         "url": "https://<your-service>.up.railway.app/mcp",
+        "protocol": "2026-07-28",
         "oauth": false,
         "headers": { "Authorization": "Bearer {env:ARKIVE_MCP_TOKEN}" }
       }
@@ -155,6 +184,8 @@ Copy the token from the service's variables and give it to the assistant through
   }
 }
 ```
+
+Attached skills need `experimental.mcp_skills` turned on and a connection that uses MCP protocol version `2026-07-28`. The `protocol` setting pins that version. The configuration above was tested with the pin; an OpenCode version that negotiates `2026-07-28` on its own does not need it. With both, OpenCode lists the skills as `arkive:<name>` and loads one when the assistant activates it, checking each file's size and digest. Without them, the tools work as before, and the skill files stay readable as MCP resources at their `skill://` URIs, but OpenCode does not offer them as skills. OpenCode 2.4.5 may also leave out a skill whose name has characters outside ASCII, such as `café-notes`. Arkive still serves that skill, and its files stay readable at their `skill://` URIs.
 
 OpenCode resolves `{env:ARKIVE_MCP_TOKEN}` from the environment of the OpenCode process. When OpenCode runs as a background service, set the variable in that service's environment, because a value exported in your shell does not reach it. A password manager's run command can also supply the variable, but only to the process it starts. When OpenCode runs as a background service, the run command has to start that service, or the service's environment must hold the variable. Wrapping only a client that connects to an already-running service does not pass the token.
 

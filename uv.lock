@@ -44,6 +44,7 @@ version = "0.3.0"
 source = { editable = "." }
 dependencies = [
     { name = "docling-slim", extra = ["format-html", "format-xlsx"] },
+    { name = "httpx2" },
     { name = "lxml" },
     { name = "mcp" },
     { name = "numpy" },
@@ -53,6 +54,7 @@ dependencies = [
     { name = "pillow" },
     { name = "pydantic" },
     { name = "pypdfium2" },
+    { name = "pyyaml" },
     { name = "typer" },
 ]
 
@@ -73,6 +75,7 @@ dev = [
 requires-dist = [
     { name = "botocore", marker = "extra == 'remote'", specifier = "==1.44.14" },
     { name = "docling-slim", extras = ["format-html", "format-xlsx"], specifier = "==2.153.0" },
+    { name = "httpx2", specifier = "==2.13.1" },
     { name = "lxml", specifier = "==6.1.3" },
     { name = "mcp", specifier = "==2.3.0" },
     { name = "numpy", specifier = "==2.5.3" },
@@ -82,6 +85,7 @@ requires-dist = [
     { name = "pillow", specifier = "==12.3.0" },
     { name = "pydantic", specifier = "==2.13.4" },
     { name = "pypdfium2", specifier = "==5.13.0" },
+    { name = "pyyaml", specifier = "==6.0.4" },
     { name = "typer", specifier = "==0.26.8" },
 ]
 provides-extras = ["remote"]

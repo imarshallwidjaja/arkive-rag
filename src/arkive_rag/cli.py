@@ -24,6 +24,7 @@ from arkive_rag.llm import (
 )
 from arkive_rag.models import ArkiveError, VersionScope
 from arkive_rag.server import LOOPBACK_HOSTS, TopicCatalog, create_mcp_server
+from arkive_rag.skill_sources import GitHubSkill
 from arkive_rag.snapshot import QueryEmbedder, TopicSnapshot, check_build_paths, write_snapshot
 
 app = typer.Typer(no_args_is_help=True, add_completion=False, pretty_exceptions_enable=False)
@@ -254,6 +255,13 @@ def serve(
     allow_nonlocal: Annotated[
         bool, typer.Option(help="Allow streamable-http on a non-loopback host.")
     ] = False,
+    skills: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--skill",
+            help="Attach a skill directory or public GitHub URL. Repeat for multiple skills.",
+        ),
+    ] = None,
 ) -> None:
     """Serve snapshots over MCP."""
     if transport == "streamable-http" and host not in LOOPBACK_HOSTS and not allow_nonlocal:
@@ -264,7 +272,10 @@ def serve(
         )
         raise typer.Exit(1)
     with _domain_errors(), TopicCatalog(snapshots) as catalog:
-        server = create_mcp_server(catalog, query_embedder_for(catalog.snapshots))
+        sources = [GitHubSkill.parse(s) if "://" in s else Path(s).absolute() for s in skills or ()]
+        server = create_mcp_server(
+            catalog, query_embedder_for(catalog.snapshots), skill_sources=sources
+        )
         if transport == "stdio":
             server.run("stdio")
         else:

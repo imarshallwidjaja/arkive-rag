@@ -32,6 +32,8 @@ from arkive_rag.models import (
     choices,
     echoed,
 )
+from arkive_rag.skill_sources import Source
+from arkive_rag.skills import SkillsExtension
 from arkive_rag.snapshot import (
     QueryEmbedder,
     TopicSnapshot,
@@ -150,13 +152,16 @@ def create_mcp_server(
     embed_query: QueryEmbedder | None = None,
     *,
     change_notifications: bool = True,
+    skill_sources: Sequence[Source] = (),
 ) -> MCPServer:
     """The eleven tools over `catalog`. With `change_notifications=False` the server
     advertises no change notifications to 2026-07-28 clients and answers
     `subscriptions/listen` with Method not found instead of holding a stream open."""
+    skills = SkillsExtension(skill_sources) if skill_sources else None
     server = MCPServer(
         name="arkive-rag",
-        instructions=server_instructions(catalog),
+        instructions=server_instructions(catalog) + (skills.instructions if skills else ""),
+        extensions=[skills] if skills else [],
         version=__version__,
         subscriptions=None if change_notifications else False,
     )

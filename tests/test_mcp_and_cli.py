@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import gzip
 import hashlib
 import io
 import json
@@ -17,8 +18,10 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import anyio
+import httpx2
 import pytest
 from botocore.exceptions import (
     ConnectTimeoutError,
@@ -30,6 +33,7 @@ from botocore.exceptions import (
 from botocore.response import StreamingBody
 from botocore.stub import Stubber
 from mcp import Client, StdioServerParameters
+from mcp.server.mcpserver import MCPServer
 from mcp.types import CallToolResult, ImageContent, TextContent
 from PIL import Image
 from starlette.responses import PlainTextResponse
@@ -66,6 +70,7 @@ from arkive_rag.remote import (
     serve_remote,
 )
 from arkive_rag.server import TopicCatalog, create_mcp_server
+from arkive_rag.skill_sources import GitHubSkill
 from arkive_rag.snapshot import (
     DRAFTING_GUIDANCE,
     RESPONSE_MAX_BYTES,
@@ -1068,6 +1073,8 @@ def _modern_post(
     headers = {**AUTHORIZED, "mcp-protocol-version": MODERN_PROTOCOL, "mcp-method": method}
     if method == "tools/call":
         headers["mcp-name"] = body["params"]["name"]
+    if method == "resources/read":
+        headers["mcp-name"] = body["params"]["uri"]
     reply = client.post("/mcp", headers=headers, json=body)
     assert reply.headers["content-type"].startswith("application/json")
     return reply.json()  # type: ignore[no-any-return]
@@ -1453,9 +1460,369 @@ REMOTE_ENV = {
 }
 
 
+SKILL_NAMES = ("café-notes", "field-review")
+SKILL_URLS = [
+    "https://github.com/example/workflows/tree/main/.apm%2Fskills%2Fcaf%C3%A9-notes",
+    "https://raw.githubusercontent.com/example/workflows/main/.apm/skills/field-review/SKILL.md",
+]
+
+
+def _skill_content(name: str, revision: str) -> dict[str, bytes]:
+    return {
+        "SKILL.md": (
+            f"---\r\nname: {name}\r\ndescription: Review notes\r\n"
+            f"extra: [1, false, on, 2026-12-10, 0o17, 017, ~]\r\n---\r\nReview {revision}.\r\n"
+        ).encode(),
+        "references/café.md": f"\ufeff{name}: {revision}\r\n".encode(),
+        "assets/sample.md.gz": gzip.compress(revision.encode(), mtime=0),
+    }
+
+
+class PublicSkillRepo:
+    def __init__(self) -> None:
+        self.head = "a" * 40
+        self.requests: list[str] = []
+
+    def reply(self, request: httpx2.Request) -> httpx2.Response:
+        assert "authorization" not in request.headers and "cookie" not in request.headers
+        url = request.url
+        self.requests.append(str(url))
+        if url.host == "api.github.com" and url.path.startswith(
+            "/repos/example/workflows/commits/"
+        ):
+            ref = url.raw_path.decode().removeprefix("/repos/example/workflows/commits/")
+            refs = {
+                "main": self.head,
+                "v1": "a" * 40,
+                "tags%2Fv1": "b" * 40,
+                f"heads%2F{'c' * 40}": "a" * 40,
+                "v1%2Bbuild": "b" * 40,
+            }
+            assert ref in refs or re.fullmatch("[0-9a-fA-F]{40}", ref), ref
+            revision = refs.get(ref, ref)
+            self.head = "b" * 40  # Branch moves before the file list is fetched.
+            return httpx2.Response(200, content=revision.encode())
+        if url.host == "api.github.com":
+            revision = url.path.removeprefix("/repos/example/workflows/git/trees/")
+            assert revision in {"a" * 40, "b" * 40} and url.query == b"recursive=1"
+            tree = []
+            for name in SKILL_NAMES:
+                for path, data in _skill_content(name, revision).items():
+                    sha = hashlib.sha1(f"blob {len(data)}\0".encode() + data).hexdigest()
+                    tree.append(
+                        {
+                            "path": f".apm/skills/{name}/{path}",
+                            "sha": sha,
+                            "size": len(data),
+                            "type": "blob",
+                            "mode": "100644",
+                        }
+                    )
+            return httpx2.Response(200, json={"tree": tree, "truncated": False})
+        assert url.host == "raw.githubusercontent.com"
+        _, _, revision, _, _, name, path = url.path.lstrip("/").split("/", 6)
+        assert revision in {"a" * 40, "b" * 40}
+        return httpx2.Response(200, content=_skill_content(name, revision)[path])
+
+
+def _check_skill_resources(client: TestClient, entry: dict[str, Any], revision: str) -> None:
+    name = entry["frontmatter"]["name"]
+    assert entry["frontmatter"] == {
+        "name": name,
+        "description": "Review notes",
+        "extra": [1, False, "on", "2026-12-10", 15, 17, None],
+    }
+    expected = _skill_content(name, revision)
+    base = f"skill://{quote(name)}/"
+    assert entry["uri"] == base + "SKILL.md"
+    assert len(entry["resources"]) == len(expected)
+    for item in entry["resources"]:
+        path = item["uri"].removeprefix(base).replace("caf%C3%A9", "café")
+        data = expected.pop(path)
+        assert item["digest"] == "sha256:" + hashlib.sha256(data).hexdigest()
+        assert item["size"] == len(data)
+        read = _modern_post(client, "resources/read", {"uri": item["uri"]})
+        (content,) = read["result"]["contents"]
+        assert content["uri"] == item["uri"]
+        if path.endswith(".gz"):
+            assert content["mimeType"] == "application/octet-stream"
+            assert base64.b64decode(content["blob"], validate=True) == data
+        else:
+            assert content["text"].encode() == data
+
+
+def test_github_skills_remain_pinned_until_restart(
+    remote_snapshot: bytes, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = PublicSkillRepo()
+
+    async def github(transport: Any, request: httpx2.Request) -> httpx2.Response:
+        return repo.reply(request)
+
+    monkeypatch.setattr(httpx2.AsyncHTTPTransport, "handle_async_request", github)
+    a, b, c = "a" * 40, "b" * 40, "c" * 40
+    folder = "https://github.com/example/workflows/{}/{}/.apm/skills/{}"
+    for (survey, field), resolutions, urls in [
+        ((a, a), 1, SKILL_URLS),
+        ((b, b), 1, SKILL_URLS),  # A restart resolves the same branch URL again.
+        ((a, a), 1, [url.replace("/main/", "/v1/") for url in SKILL_URLS]),
+        (
+            (a, a),
+            1,
+            [
+                url.replace("main", a).replace("/tree/", "/blob/")
+                + ("/SKILL.md" if "/tree/" in url else "")
+                for url in SKILL_URLS
+            ],
+        ),
+        # A tag-qualified link does not change what a bare ref of the same name selects.
+        (
+            (a, b),
+            2,
+            [
+                SKILL_URLS[0].replace("/main/", "/v1/"),
+                SKILL_URLS[1].replace("/main/", "/refs/tags/v1/"),
+            ],
+        ),
+        # A qualified branch named like a SHA is a branch, not a pin; '+' may be literal.
+        (
+            (b, a),
+            2,
+            [
+                folder.format("tree", "v1+build", "café-notes/"),
+                folder.format("raw", f"refs/heads/{c}", "field-review/SKILL.md"),
+            ],
+        ),
+        (
+            (b, b),
+            1,
+            [
+                folder.format("tree", "v1+build", "café-notes"),
+                folder.format("blob", "v1%2Bbuild", "field-review/SKILL.md"),
+            ],
+        ),
+    ]:
+        revision = {"café-notes": survey, "field-review": field}
+        settings = RemoteSettings.from_environ(
+            {
+                **REMOTE_ENV,
+                "ARKIVE_SKILL_URLS": json.dumps(urls),
+                "ARKIVE_SNAPSHOT_DIR": str(tmp_path),
+                "ARKIVE_SNAPSHOT_SHA256": hashlib.sha256(remote_snapshot).hexdigest(),
+            }
+        )
+        repo.requests.clear()
+
+        def check(app: ASGIApp, port: int, revision: dict[str, str] = revision) -> None:
+            with TestClient(app, base_url=f"https://{REMOTE_HOST}") as client:
+                discover = _modern_post(client, "server/discover")["result"]
+                assert discover["capabilities"]["extensions"] == {
+                    "io.modelcontextprotocol/skills": {}
+                }
+                assert "resources" in discover["capabilities"]
+                listing = _modern_post(client, "skills/list")["result"]
+                assert [s["frontmatter"]["name"] for s in listing["skills"]] == sorted(SKILL_NAMES)
+                for entry in listing["skills"]:
+                    _check_skill_resources(client, entry, revision[entry["frontmatter"]["name"]])
+                    assert entry["uri"] in discover["instructions"]
+                    get = _modern_post(client, "skills/get", {"uri": entry["uri"]})["result"]
+                    assert get["skill"] == entry
+                    for result in (get, listing):
+                        assert (result["resultType"], result["ttlMs"], result["cacheScope"]) == (
+                            "complete",
+                            0,
+                            "private",
+                        )
+                unknown = _modern_post(client, "skills/get", {"uri": "skill://missing/SKILL.md"})
+                assert unknown["error"]["code"] == -32602
+                legacy = client.post("/mcp", headers=AUTHORIZED, json=_rpc("resources/list"))
+                resources = legacy.json()["result"]["resources"]
+                assert len(resources) == 6
+                assert sorted(
+                    (r["name"], r["description"]) for r in resources if "description" in r
+                ) == [(name, "Review notes") for name in sorted(SKILL_NAMES)]
+                denied = client.post("/mcp", json=_rpc("resources/read", {"uri": entry["uri"]}))
+                assert denied.status_code == 401
+
+        serve_remote(settings, FakeObjectStore(remote_snapshot), check)
+        # One commit resolution and one tree per distinct ref, then six files.
+        assert len(repo.requests) == 2 * resolutions + 6
+
+
+def test_local_skill_snapshot_via_installed_cli(
+    remote_catalog: TopicCatalog, tmp_path: Path
+) -> None:
+    roots = [tmp_path / name for name in SKILL_NAMES]
+    args = ["serve", str(remote_catalog.snapshots[0].path)]
+    for root in roots:
+        for path, data in _skill_content(root.name, "local").items():
+            file = root / path
+            file.parent.mkdir(exist_ok=True, parents=True)
+            file.write_bytes(data)
+        args.extend(["--skill", str(root)])
+
+    async def read() -> None:
+        params = StdioServerParameters(
+            command=str(ARKIVE_RAG), args=args, env=CHILD_ENV, cwd=tmp_path
+        )
+        async with Client(params) as client:
+            for root in roots:
+                (root / "SKILL.md").unlink()
+                result = await client.read_resource(f"skill://{quote(root.name)}/SKILL.md")
+                (content,) = result.contents
+                assert (
+                    hasattr(content, "text")
+                    and content.text.encode() == _skill_content(root.name, "local")["SKILL.md"]
+                )
+
+    anyio.run(read)
+
+
+@pytest.mark.parametrize(
+    "invalid", ["duplicate", "symlink", "missing", "wrong-name", "uppercase", "yaml", "oversized"]
+)
+def test_cli_refuses_incomplete_skills(
+    remote_catalog: TopicCatalog, tmp_path: Path, invalid: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "survey-notes"
+    root.mkdir()
+    file = root / "SKILL.md"
+    file.write_bytes(_skill_content(root.name, "local")["SKILL.md"])
+    args = ["serve", str(remote_catalog.snapshots[0].path), "--skill", str(root)]
+    match invalid:
+        case "duplicate":
+            args.extend(["--skill", str(root)])
+        case "symlink":
+            (root / "reference").symlink_to(tmp_path)
+        case "missing":
+            file.unlink()
+        case "wrong-name":
+            file.write_bytes(_skill_content("another-name", "local")["SKILL.md"])
+        case "uppercase":
+            upper = root.rename(tmp_path / "Survey-notes")
+            (upper / "SKILL.md").write_bytes(_skill_content(upper.name, "local")["SKILL.md"])
+            args[-1] = str(upper)
+        case "oversized":
+            with (root / "asset").open("wb") as output:
+                output.truncate(16 * 1024**2 + 1)
+        case "yaml":
+            file.write_bytes(
+                b"---\nname: survey-notes\nname: survey-notes\ndescription: review\n---\n"
+            )
+    monkeypatch.setattr(MCPServer, "run", lambda *_: None)
+    result = CliRunner().invoke(app, args)
+    assert result.exit_code == 1 and "error:" in result.stderr
+    if invalid == "uppercase":
+        assert "invalid skill directory name" in result.stderr
+
+
+@pytest.mark.parametrize("status", [302, 404, 429])
+def test_unavailable_github_skill_prevents_startup(
+    remote_snapshot: bytes, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: int
+) -> None:
+    async def refuse(transport: Any, request: httpx2.Request) -> httpx2.Response:
+        assert request.url.host == "api.github.com"
+        return httpx2.Response(status, headers={"Location": "https://elsewhere.example/"})
+
+    monkeypatch.setattr(httpx2.AsyncHTTPTransport, "handle_async_request", refuse)
+    settings = RemoteSettings.from_environ(
+        {
+            **REMOTE_ENV,
+            "ARKIVE_SKILL_URLS": json.dumps(SKILL_URLS),
+            "ARKIVE_SNAPSHOT_DIR": str(tmp_path),
+            "ARKIVE_SNAPSHOT_SHA256": hashlib.sha256(remote_snapshot).hexdigest(),
+        }
+    )
+    with pytest.raises(ArkiveError, match=f"HTTP {status}"):
+        serve_remote(settings, FakeObjectStore(remote_snapshot), lambda *_: pytest.fail("started"))
+
+
+@pytest.mark.parametrize(
+    ("fault", "message"),
+    [
+        ("partial", "truncated"),
+        ("link", "symlink"),
+        ("length", "byte limit"),
+        ("blob", "does not match"),
+        ("absent", "no root SKILL.md"),
+        ("pin", "requested commit SHA"),
+    ],
+)
+def test_invalid_git_tree_prevents_startup(
+    remote_catalog: TopicCatalog, monkeypatch: pytest.MonkeyPatch, fault: str, message: str
+) -> None:
+    repo = PublicSkillRepo()
+
+    async def damaged(transport: Any, request: httpx2.Request) -> httpx2.Response:
+        reply = repo.reply(request)
+        if fault == "pin" and "/commits/" in request.url.path:
+            return httpx2.Response(200, content=b"b" * 40)
+        if "/git/trees/" not in request.url.path:
+            return reply
+        tree = reply.json()
+        entry = tree["tree"][0]
+        match fault:
+            case "partial":
+                tree["truncated"] = True
+            case "link":
+                entry["mode"] = "120000"
+            case "length":
+                entry["size"] -= 1
+            case "blob":
+                entry["sha"] = "0" * 40
+            case "absent":
+                tree["tree"].remove(entry)
+        return httpx2.Response(200, json=tree)
+
+    monkeypatch.setattr(httpx2.AsyncHTTPTransport, "handle_async_request", damaged)
+    monkeypatch.setattr(MCPServer, "run", lambda *_: None)
+    args = ["serve", str(remote_catalog.snapshots[0].path), "--skill", SKILL_URLS[0]]
+    if fault == "pin":
+        args[-1] = SKILL_URLS[0].replace("/main/", f"/{'A' * 40}/")
+    result = CliRunner().invoke(app, args)
+    assert result.exit_code == 1 and message in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("url", "selected"),
+    [
+        ("https://github.com/Example/Repo/tree/main", ("example/repo", "main", "")),
+        ("https://github.com/example/repo/tree/main/", ("example/repo", "main", "")),
+        ("https://github.com/example/repo/blob/main/SKILL.md", ("example/repo", "main", "")),
+        (
+            "https://github.com/example/repo/tree/main/.apm%2Fskills%2Fdesign-precedents/",
+            ("example/repo", "main", ".apm/skills/design-precedents"),
+        ),
+        (
+            "https://github.com/example/repo/raw/refs/heads/main/a/SKILL.md",
+            ("example/repo", "refs/heads/main", "a"),
+        ),
+        (
+            "https://raw.githubusercontent.com/example/repo/refs/tags/v1%2B2/a/b/SKILL.md",
+            ("example/repo", "refs/tags/v1+2", "a/b"),
+        ),
+    ],
+)
+def test_github_skill_urls_select_one_ref_and_directory(
+    url: str, selected: tuple[str, str, str]
+) -> None:
+    skill = GitHubSkill.parse(url)
+    assert (skill.repo, skill.ref, skill.directory) == selected
+
+
 @pytest.mark.parametrize(
     ("name", "value"),
     [
+        ("ARKIVE_SKILL_URLS", "not json"),
+        ("ARKIVE_SKILL_URLS", '["/tmp/canary"]'),
+        ("ARKIVE_SKILL_URLS", '["https://canary@example.org/sample/repo/tree/main/root"]'),
+        ("ARKIVE_SKILL_URLS", '["https://github.com/example/test/tree/main/%2E%2E/root"]'),
+        ("ARKIVE_SKILL_URLS", '["https://github.com/example/test/blob/main//SKILL.md"]'),
+        ("ARKIVE_SKILL_URLS", '["https://github.com/example/test/tree/main//"]'),
+        ("ARKIVE_SKILL_URLS", '["https://github.com/example/test/tree/a%2Fb/root"]'),
+        ("ARKIVE_SKILL_URLS", '["https://github.com/example/test/tree/a%0Ab/root"]'),
+        ("ARKIVE_SKILL_URLS", '["https://github.com/example/test/tree/../root"]'),
+        ("ARKIVE_SKILL_URLS", '["https://www.github.com/example/test/tree/main/root"]'),
         ("ARKIVE_MCP_TOKEN", "short-token"),
         ("ARKIVE_MCP_TOKEN", "fictional token with spaces 0123456789"),
         ("ARKIVE_PUBLIC_URL", f"http://{REMOTE_HOST}"),

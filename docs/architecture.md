@@ -1427,6 +1427,46 @@ facet twice is a usage error, because each facet takes one value. They also
 take `--type` and `--versions current|all`, and print the `SearchResult` or
 `GrepResult` as JSON.
 
+### Attached skill resources
+
+`create_mcp_server` adds the `io.modelcontextprotocol/skills` extension only when
+sources are configured. `skill_sources.py` reads local directories without following
+links: every ancestor of the selected root and every entry under it is opened with
+`O_NOFOLLOW`, so a symbolic link anywhere on that path is refused. Within the selected
+root, a `.git` path component or a special file is also refused; a `.git` component
+among the root's ancestors is not checked. `GitHubSkill.parse` reduces a
+`tree`, `blob` or `raw` URL on `github.com`, or a `raw.githubusercontent.com` URL, to
+repository, ref and directory, checking each decoded path component before it
+drops `SKILL.md` or one trailing slash. The ref is one decoded Git ref name component,
+optionally qualified by `refs/heads/` or `refs/tags/`. Sources are grouped by
+repository and exact ref; each group resolves once through
+`GET /repos/<repo>/commits/<ref>` (`heads%2F<name>` or `tags%2F<name>` when
+qualified), and only a bare 40-digit hexadecimal ref must resolve to itself. The
+group then enumerates the recursive Git tree at that commit and checks each downloaded
+file against its tree size and Git blob SHA. No source is fetched on an MCP read.
+
+`skills.py` builds the static MCP resources and [SEP-2640](https://github.com/modelcontextprotocol/modelcontextprotocol/blob/main/seps/2640-skills-extension.md)
+manifests from those same bytes. `skills/list` returns complete entries; `skills/get`
+accepts the entry URI `skill://<name>/SKILL.md`. Both return the author's frontmatter
+and every file's URI, SHA-256 digest and raw byte size. Frontmatter plain scalars are
+typed by the YAML 1.2 core schema, matching the MCP skills client's frontmatter reader,
+so `on` and dates stay strings and `017` is decimal; `metadata` must map strings to
+strings and unknown fields pass through. Modern responses carry `ttlMs: 0` and
+`cacheScope: "private"`, so clients can refresh after a restart; the SDK adds
+`resultType: "complete"`. `resources/read` serves UTF-8 text or base64 blobs; a file
+with a compression suffix such as `.gz` is `application/octet-stream`. Resource-capable
+clients can also use `resources/list`, where each entry `SKILL.md` carries the skill's
+name and description, and the entry URIs in the server instructions. A server without
+attachments retains its existing capabilities.
+
+Startup limits are 16 roots, 512 files and 16 MiB per skill, and 64 MiB of
+file content across all skills. Each recursive Git tree response must be complete
+and at most 8 MiB. All GitHub transfers together have a 120-second deadline and
+individual network operations have a 10-second timeout. File paths are limited
+to 64 components and 4096 UTF-8 bytes; local directory walks admit 2048 entries
+including directories. The frontmatter limit is 64 KiB. Mappings require unique
+string keys; YAML aliases, non-JSON values and nesting beyond 32 levels are refused.
+
 ## Remote serving
 
 `arkive-rag-remote` (installed with the `remote` extra, which adds the pinned
@@ -1474,7 +1514,8 @@ Startup, in `serve_remote`:
    directory. Any failure removes the partial file. Without
    `ARKIVE_SNAPSHOT_DIR` the directory is a temporary one removed on exit.
 4. `TopicCatalog` opens the file with `TopicSnapshot.open`, the same integrity
-   check as local serving, and only then is the listener started (uvicorn on
+   check as local serving. The server loads any public GitHub skills configured
+   by `ARKIVE_SKILL_URLS` before it starts the listener (uvicorn on
    `0.0.0.0:$PORT`, lifespan on, no access log, no proxy headers, no server
    header).
 

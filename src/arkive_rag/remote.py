@@ -37,6 +37,7 @@ from arkive_rag.pinned_snapshot import (
     prepare_pinned_snapshot,
 )
 from arkive_rag.server import TopicCatalog, create_mcp_server
+from arkive_rag.skill_sources import GitHubSkill, remote_skill_sources
 
 logger = logging.getLogger(__name__)
 
@@ -129,6 +130,7 @@ class RemoteSettings:
     pin: SnapshotPin
     snapshot_dir: Path | None
     port: int
+    skill_urls: tuple[GitHubSkill, ...] = ()
 
     @classmethod
     def from_environ(cls, env: Mapping[str, str]) -> RemoteSettings:
@@ -172,6 +174,7 @@ class RemoteSettings:
             ),
             snapshot_dir=Path(snapshot_dir) if snapshot_dir else None,
             port=_integer(env, "PORT", DEFAULT_PORT, maximum=65_535),
+            skill_urls=remote_skill_sources(env.get("ARKIVE_SKILL_URLS", "[]")),
         )
 
 
@@ -412,7 +415,10 @@ def serve_remote(
         with TopicCatalog([path]) as catalog:
             # The catalog never changes while serving, so there is nothing to subscribe to.
             server = create_mcp_server(
-                catalog, query_embedder_for(catalog.snapshots), change_notifications=False
+                catalog,
+                query_embedder_for(catalog.snapshots),
+                change_notifications=False,
+                skill_sources=settings.skill_urls,
             )
             app = remote_app(server, settings.public_origin, settings.token, limits)
             run_server(app, settings.port)

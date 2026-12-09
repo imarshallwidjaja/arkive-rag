@@ -1,5 +1,6 @@
 # Image for `arkive-rag-remote`: one digest-pinned snapshot fetched from S3-compatible storage
-# at startup and served over authenticated streamable HTTP. Build from a tracked-only export of
+# at startup and optional public GitHub skills from ARKIVE_SKILL_URLS. Both are served over
+# authenticated streamable HTTP. Build from a tracked-only export of
 # the repository (see docs/remote-serving.md); the root .dockerignore admits only the package's
 # Python files, the lockfile, pyproject.toml and README.md.
 FROM ghcr.io/astral-sh/uv:0.13.5@sha256:32a7bb39b496babbd997b0a39a4d66c126bdaf5661b302bf6f06abda8deca6ff AS uv

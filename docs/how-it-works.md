@@ -55,3 +55,19 @@ The listing and search tools can narrow results by the filters Arkive found, suc
 **The drafting packet.** To draft, the assistant sends the new project's facts to the drafting tool. The tool returns relevant past examples with key sections, reviewer lessons and the team's collection notes. It flags sections with recurring wording and includes a few samples to help the assistant judge what may carry over. [Two everyday workflows](overview.md#two-everyday-workflows) describes what the packet holds.
 
 [Appendix B: Server tools and drafting reference](appendices/mcp-tools-and-drafting.md) lists every tool with its options and size limits, and explains how the packet is assembled.
+
+### Attaching skills
+
+To give assistants a workflow alongside a snapshot, pass its directory or a public GitHub folder URL to `--skill`. Repeat the option for another skill:
+
+```sh
+arkive-rag serve /tmp/arkive-examples/coastal-survey-projects.arkive.db \
+  --skill ./skills/survey-notes \
+  --skill 'https://github.com/<owner>/<repo>/tree/main/.apm%2Fskills%2Ffield-review'
+```
+
+Each directory needs a `SKILL.md` that starts with YAML frontmatter. Its `name` must match the directory name and be at most 64 characters long. It uses letters and digits from any script, with no uppercase letters, in groups joined by single hyphens, such as `survey-notes` or `café-notes`. Its `description` must be 1 to 1024 characters. Use distinct names. Values are read the way MCP skill clients read them, so `on` and `2026-12-10` stay text. `metadata`, when present, must map names to text values, as the Agent Skills format requires. Other fields are passed to clients unchanged, and a client may ignore fields it does not support.
+
+Arkive serves **every regular file under each directory**, including unlinked references, hidden files and binary assets. Attach only directories whose entire contents you want clients to read. Arkive never runs attached files, but an assistant that loads a skill may follow its instructions or run its scripts. Arkive refuses a local directory that contains a symbolic link or a `.git` entry, or whose path passes through a symbolic link.
+
+A GitHub `blob` or raw link to `SKILL.md` attaches the same whole directory. A branch link picks up changes on server restart, and a full commit SHA pins a version. Every read until the next restart uses the files loaded at startup. Assistants with MCP Skills support can discover and activate the workflows, and other clients can read the files as MCP resources at their `skill://` URIs. [Remote settings](remote-serving.md#attaching-skills-from-github) lists the accepted GitHub links and how to connect OpenCode.
