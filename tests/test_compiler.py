@@ -1545,7 +1545,7 @@ LOCATION_SECTIONS = (
         2,
         "Rainfall",
         "> **[Visual \u2014 Page 2: Rainfall chart]**\n> Nine Year Median = 330.9 mm\n"
-        "> for 2016\u20132017",
+        "> for 2016\u20132017 at the Tide-\n> Gauge North station",
     ),
     shown(3, "Methods", "The multi-\nbeam survey used `LAT` as the *vertical* datum."),
     shown(4, "Grid", "The multi\u2010\nswath run used _LAT_ on a 2 * 3 m grid, file dry_run.tif."),
@@ -1559,6 +1559,9 @@ LOCATION_SECTIONS = (
         ("| Dry season | harbour_dry_depth_thresh.tif |", 1),
         ("NINE YEAR MEDIAN = 330.9 mm for 2016-2017", 2),
         ("Rainfall chart] Nine Year Median", 2),
+        # A line-break hyphen inside a block quote joins like one outside it.
+        ("at the Tide-\nGauge North station", 2),
+        ("at the TideGauge North station", 2),
         ("multibeam survey used LAT as the vertical datum", 3),
         # A Unicode hyphen at a line break joins; `_` emphasis is ignored.
         ("multiswath run used LAT", 4),
@@ -1568,6 +1571,8 @@ LOCATION_SECTIONS = (
         ("on a 2 3 m grid", None),
         ("file dryrun.tif", None),
         ("survey used lidar", None),
+        ("at the Tide-\nGauge South station", None),
+        ("at the Tide Gauge North station", None),
         ("  ", None),
     ],
 )
@@ -1575,6 +1580,47 @@ def test_quotes_are_located_through_markup_case_dashes_and_hyphenation(
     quote: str, ordinal: int | None
 ) -> None:
     assert locate_quote(quote, LOCATION_SECTIONS) == ordinal
+
+
+DEPTH_SECTIONS = (
+    shown(1, "Grade", "> Grade: A-\n>> 1 point was deducted."),
+    shown(2, "Score", ">> Score: B-\n> 2 points were restored."),
+    shown(3, "Total", "Total: C-\n> 3 points pending."),
+    shown(4, "Rank", "> Rank: D-\n4 entries follow."),
+    shown(5, "Nested", ">> Over-\n> > lap and re-\n>>en-\n>>try"),
+    shown(6, "Gap", "> Pre-\n>\n> amble"),
+)
+
+
+@pytest.mark.parametrize(
+    ("quote", "ordinal"),
+    [
+        # A change of block-quote depth is structure, so a line-ending hyphen stays text.
+        ("Grade: A- 1 point was deducted", 1),
+        ("Grade: A1 point", None),
+        ("Score: B- 2 points", 2),
+        ("Score: B2 points", None),
+        ("Total: C- 3 points", 3),
+        ("Total: C3 points", None),
+        ("Rank: D- 4 entries", 4),
+        ("Rank: D4 entries", None),
+        # At one depth, however the markers are spaced, every line-break hyphen joins.
+        ("Overlap and reentry", 5),
+        ("Over- lap", None),
+        # A blank quoted line ends the paragraph.
+        ("Pre- amble", 6),
+        ("Preamble", None),
+    ],
+)
+def test_line_break_hyphens_join_only_within_one_block_quote_depth(
+    quote: str, ordinal: int | None
+) -> None:
+    assert locate_quote(quote, DEPTH_SECTIONS) == ordinal
+
+
+def test_a_quote_wrapped_inside_a_visual_transcript_is_not_located_outside_asides() -> None:
+    wrapped = "at the Tide-\nGauge North station"
+    assert locate_quote(wrapped, LOCATION_SECTIONS, outside_asides=True) is None
 
 
 def draft(*quotes: str, attributes: Sequence[str] = ()) -> ObservationDraft:

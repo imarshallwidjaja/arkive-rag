@@ -464,7 +464,7 @@ moved. Each PDF, Word and PowerPoint file follows one path:
    quote, never a section number. Code locates each quote in the whole stored
    text of the batch's sections (never in the line of left-out rows) with `fold_for_quote` (NFKC, case, Unicode dashes, whitespace,
    `*` and `_` emphasis, backticks, table pipes, block-quote markers and
-   line-break hyphenation ignored; a `*` with spaces on both sides and an
+   line-break hyphenation between lines at the same block-quote depth ignored; a `*` with spaces on both sides and an
    underscore inside a word stay text) and records the first containing
    section's ordinal; an attribute's quote counts only outside the section's
    asides (`without_asides`), because a comment, tracked change, speaker note

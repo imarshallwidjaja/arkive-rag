@@ -108,8 +108,9 @@ FacetBinding = Literal["path", "content"]
 # Text folding.
 
 _DASHES = re.compile(r"[\u2010-\u2015\u2212]")
-_LINE_HYPHENATION = re.compile(r"(?<=\w)-[ \t]*\n[ \t]*(?=\w)")
-_BLOCK_QUOTE_MARKERS = re.compile(r"^[ \t]*(?:>[ \t]?)+", re.MULTILINE)
+_HYPHEN_AT_LINE_END = re.compile(r"(?<=\w)-[ \t]*$")
+_WORD_AT_LINE_START = re.compile(r"[ \t]*(?=\w)")
+_BLOCK_QUOTE_PREFIX = re.compile(r"[ \t]*(?:>[ \t]?)+")
 # An asterisk run is emphasis unless whitespace (or the text edge) is on both sides, as in a
 # literal `2 * 3`. An underscore run is emphasis only at a word edge, so `harbour_dry` keeps
 # its underscore.
@@ -135,17 +136,45 @@ def fold_facet_label(text: str) -> str:
     return fold_text(text).strip()
 
 
+def _unquoted_and_dehyphenated(text: str) -> str:
+    """`text` without block-quote markers, with each line-break hyphen between two lines of
+    the same quote depth joined. A depth change is structure, not a wrapped word, so a hyphen
+    before it stays."""
+    # Only the previous physical line's depth and text decide a join, so a joined line is
+    # appended as a fragment instead of rebuilding the growing logical line.
+    fragments: list[str] = []
+    previous_depth = 0
+    for line in text.split("\n"):
+        prefix = _BLOCK_QUOTE_PREFIX.match(line)
+        depth = prefix[0].count(">") if prefix else 0
+        body = line[prefix.end() :] if prefix else line
+        start = _WORD_AT_LINE_START.match(body)
+        hyphen = None
+        if fragments and start and previous_depth == depth:
+            hyphen = _HYPHEN_AT_LINE_END.search(fragments[-1])
+        if hyphen and start:
+            fragments[-1] = fragments[-1][: hyphen.start()]
+            fragments.append(body[start.end() :])
+        else:
+            if fragments:
+                fragments.append("\n")
+            fragments.append(body)
+        previous_depth = depth
+    return "".join(fragments)
+
+
 def fold_for_quote(text: str) -> str:
     """`fold_text` with Markdown markup ignored, for locating a model's quote in source text.
 
-    Unicode dashes become `-` first, so line-break hyphenation with any dash is joined; then
-    block-quote markers, `*` and `_` emphasis, backticks and table pipes are dropped, and
+    Unicode dashes become `-` first; then block-quote markers are dropped and a line-break
+    hyphen with any dash is joined when both lines sit at the same quote depth, so a word
+    wrapped inside a visual transcript matches its unwrapped quote, and a hyphen before a
+    depth change stays; then `*` and `_` emphasis, backticks and table pipes are dropped, and
     whitespace runs become one space, so a quote of a table row or of a visual transcript
     matches the Markdown it came from.
     """
     text = _DASHES.sub("-", unicodedata.normalize("NFKC", text))
-    text = _LINE_HYPHENATION.sub("", text)
-    text = _EMPHASIS.sub("", _BLOCK_QUOTE_MARKERS.sub("", text)).replace("|", " ")
+    text = _EMPHASIS.sub("", _unquoted_and_dehyphenated(text)).replace("|", " ")
     return _WHITESPACE.sub(" ", fold_text(text)).strip()
 
 
