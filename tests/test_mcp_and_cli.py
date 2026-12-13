@@ -73,6 +73,7 @@ from arkive_rag.server import TopicCatalog, create_mcp_server
 from arkive_rag.skill_sources import GitHubSkill
 from arkive_rag.snapshot import (
     DRAFTING_GUIDANCE,
+    MAX_TABLE_QUERY,
     RESPONSE_MAX_BYTES,
     RESPONSE_MAX_LINES,
     TOPIC_PAGE_MARGIN_BYTES,
@@ -287,6 +288,20 @@ def test_mcp_errors_name_valid_options_and_offline_search_explains_itself(
     # Drafting needs no API key: without one, exemplars are ranked by BM25 alone.
     assert data(offline_draft)["exemplars"]
     assert "between 1 and 50" in error_text(too_many)
+
+
+def test_query_tables_description_states_its_limit_range_and_how_to_page() -> None:
+    async def published() -> str:
+        with TopicCatalog([]) as catalog:
+            async with Client(create_mcp_server(catalog)) as session:
+                listed = await session.list_tools()
+        (tool,) = [t for t in listed.tools if t.name == "query_tables"]
+        return tool.description or ""
+
+    description = anyio.run(published)
+    stated = re.search(r"\b1 to (\d+) tables\b", description)
+    assert stated is not None and int(stated.group(1)) == MAX_TABLE_QUERY, description
+    assert "pass it as offset" in description and "next_offset" in description, description
 
 
 # OpenCode cuts a tool result at 51,200 bytes or 2,000 lines; Arkive keeps every result

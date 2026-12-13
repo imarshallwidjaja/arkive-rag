@@ -288,8 +288,10 @@ def create_mcp_server(
         offset: int = 0,
     ) -> Annotated[CallToolResult, TableQueryResult]:
         """Rows of Markdown tables: columns keeps tables whose headers contain every given
-        name and shows those columns plus the row labels; query keeps rows matching its words
-        (paged by offset)."""
+        name and shows those columns plus the row labels; query keeps rows matching its words.
+        limit is 1 to 50 tables per call (default 20), and a page may hold fewer. While
+        next_offset is not null, pass it as offset with the other arguments unchanged for the
+        next tables."""
         with _as_tool_errors():
             return _structured(
                 catalog.get(topic).query_tables(
