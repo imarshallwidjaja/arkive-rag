@@ -47,6 +47,8 @@ uv run --locked arkive-rag search /tmp/arkive-examples/coastal-survey-projects.a
 uv run --locked arkive-rag serve /tmp/arkive-examples/coastal-survey-projects.arkive.db
 ```
 
+By default the build reads every file with the larger `gpt-6.1-sol` model at OpenAI's Standard price. `--routing balanced` reads a PDF with the cheaper `gpt-6.1-terra` when no page of the file has a text layer, and `--routing economy` also describes Markdown files with it. `--service-tier flex` asks for OpenAI's slower, half-price Flex tier on the calls that generate text. [Cost and spending limits](docs/security-privacy-and-cost.md#cost-and-spending-limits) explains both.
+
 `search` and `grep` also accept `--filter FACET=VALUE`, `--type` for a document type, and `--versions all` to include superseded drafts. Arkive works out the filter names and document types for each collection, so read them from the `inspect` output first.
 
 ## Documentation

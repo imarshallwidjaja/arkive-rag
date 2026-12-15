@@ -24,7 +24,7 @@ These pages give exact limits, settings, full result tables and the maintainer s
 
 | Document | Covers |
 | --- | --- |
-| [Appendix A: Build reference](appendices/build-and-parsing.md) | How each file format is read, how the collection is organised, size limits, caching, what the knowledge file stores, model calls during a build, and a worked example. |
+| [Appendix A: Build reference](appendices/build-and-parsing.md) | How each file format is read, how the collection is organised, size limits, caching, what the knowledge file stores, model calls during a build, routing presets and the Flex tier, and a worked example. |
 | [Appendix B: Server tools and drafting reference](appendices/mcp-tools-and-drafting.md) | Every assistant tool and its limits, how search ranks results, how the drafting packet is assembled, model prices, and how cost grows. |
 | [Appendix C: Evaluation method and full results](appendices/evaluation-benchmarks.md) | The test collections, the four kinds of test, every result for the current and previous versions, and the commands to rerun the tests tracked in this repository. Some results come from collections and runs kept outside Git, which the appendix names. |
 | [Architecture and verification reference](architecture.md) | The authoritative specification for maintainers: code modules, stored data and its checks, error handling, and the repository's verification commands. |

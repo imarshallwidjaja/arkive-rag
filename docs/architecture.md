@@ -47,14 +47,14 @@ The sections below follow the data:
 | Module | Owns |
 | --- | --- |
 | `models.py` | Domain types (readings, observation cards, facets, document roles, feedback lessons, recurring units, glossary entries, the build report, read results and the drafting packet), the provider output schemas, the shared text folding (`fold_text`, `fold_for_quote`, `heading_context`), and the `ArkiveError` hierarchy. |
-| `llm.py` | The `StructuredRequest` protocol, the provider-neutral `Tool`, the `LanguageGateway` protocol, `OpenAIGateway` (every provider call: structured Responses calls, Decisions, embeddings, the evaluation harness's agent conversations, the retry policy), `BuildCache`, `UsageMeter` with the spend limit, and `.env` loading. |
-| `compiler.py` | Reading (discovery, rendering, the transcription fidelity gate, section stitching, chunk pieces, observation cards with quote location) and binding (IDs, breadcrumbs, embeddings). `compile_corpus` composes reading, induction and binding into a `CompiledCorpus`. Its request types (`PageTranscription`, `ObserveSections`, `ConsolidateCard`) own their prompts, output schemas and reasoning efforts. |
+| `llm.py` | The `StructuredRequest` protocol, the provider-neutral `Tool`, the `LanguageGateway` protocol, `OpenAIGateway` (every provider call: structured Responses calls with their service tier, Decisions, embeddings, the evaluation harness's agent conversations, the retry policy), `BuildCache`, `UsageMeter` with prices and the spend limit, and `.env` loading. |
+| `compiler.py` | Reading (discovery, rendering, the transcription fidelity gate, section stitching, chunk pieces, observation cards with quote location) and binding (IDs, breadcrumbs, embeddings). `compile_corpus` composes reading, induction and binding into a `CompiledCorpus`; `ReaderRouting` names the reading routes a routing preset sends to a second gateway. Its request types (`PageTranscription`, `ObserveSections`, `ConsolidateCard`) own their prompts, output schemas and reasoning efforts. |
 | `induction.py` | Induction: corpus organisation in bounded batches, type canonicalisation, facet binding, version families, feedback lessons, the glossary and the topic guide; the validate-and-retry helper `generate_checked`; support checks. Its request types (`OrganiseCorpus`, `CanonicaliseFacets`, `SelectFacets`, `GroupFacetValues`, `CanonicaliseTypes`, `PartitionVersions`, `ExtractFeedbackLessons`, `WriteGlossary`, `WriteGuide`) own their prompts, schemas and efforts. |
 | `native_formats.py` | What a file's own structure holds, read from its bytes: Excel workbooks (`xlsx_markdown`) and HTML pages (`html_markdown`) as Markdown through Docling's spreadsheet and HTML backends, the Office archive limits (`open_office_archive`), the accepted-revision copy of a Word file (`accepted_revision_copy`), Word comments and tracked changes (`docx_asides`), and PowerPoint speaker notes, comments and chart data (`pptx_supplements`). It is the only module that imports Docling or openpyxl; `compiler` imports it inside the functions that read those formats. |
 | `passages.py` | Text passages, with no I/O: what a unit of section Markdown is (`standing_units`), what an aside (a visual transcript or an annotation) is and its removal (`without_asides`), the one GFM table parser and renderer (`split_table_cells`, `tables`, `render_table`, `abridge_tables`), word 4-gram `shingles` and `containment` with their thresholds, and which units of a corpus recur (`recurring_units`, over plain `TextDocument` records). Induction, the drafting packet and the evaluation harness all measure text with it. |
 | `snapshot.py` | The SQLite schema, the atomic writer, and `TopicSnapshot`, the read-only query surface (facet filters, hybrid search, grep, sections, pages, glossary lookup, document pages and the drafting packet). |
 | `server.py` | `TopicCatalog` (open snapshots keyed by topic), the eleven MCP tools and the server instructions. |
-| `cli.py` | The `arkive-rag` command. It is the only package module that reads `.env` and constructs `OpenAIGateway` (through `query_embedder_for`, which `remote` reuses); the evaluation harness in `evals/` does the same for its own runs. |
+| `cli.py` | The `arkive-rag` command. It resolves `build`'s `--routing` and `--service-tier`, and it is the only package module that reads `.env` and constructs `OpenAIGateway` (through `query_embedder_for`, which `remote` reuses); the evaluation harness in `evals/` does the same for its own runs. |
 | `pinned_snapshot.py` | `prepare_pinned_snapshot`: one object, pinned by its SHA-256, streamed through the narrow `ObjectStore` protocol into a digest-named file with the byte limit, length and digest checks, and verified cache reuse. It makes no network call itself. |
 | `remote.py` | The `arkive-rag-remote` command: environment settings (`RemoteSettings`), the botocore `S3ObjectStore`, the `BearerGate` ASGI gate and `remote_app`, and `serve_remote`, which opens the catalog before the listener starts. It never reads `.env`. |
 
@@ -148,10 +148,18 @@ moved. Each PDF, Word and PowerPoint file follows one path:
    kept), because LibreOffice otherwise draws a deletion and its replacement
    into one PDF text run (`2176019` replaced by `1998` reads `21760191998`).
    The original bytes stay the document's SHA-256 and metadata source; the
-   render cache revision is `arkive-page-render/4`. Each PDF page is rendered by pypdfium2 at
+   render cache revision is `PDF_RENDER_CACHE_REVISION`
+   (`arkive-page-render/5`) for an original PDF and `RENDER_CACHE_REVISION`
+   (`arkive-page-render/4`) for a converted Word or PowerPoint file. Each PDF
+   page is rendered by pypdfium2 at
    scale 2.0 (`PDF_RENDER_SCALE`) to WebP (quality 85, `WEBP_QUALITY`), and its
-   full Unicode native text layer is extracted. A page whose longest side would
-   pass 4,096 px (`MAX_RENDER_SIDE_PX`) at that scale, such as an A0 sheet,
+   full Unicode native text layer is extracted. A page of an original PDF
+   with no non-whitespace native text whose only top-level object is one
+   axis-aligned, unclipped raster image covering the page, with no
+   annotations, renders at that image's embedded pixel density instead
+   (`_raster_scale`). Every other page, and every page of a converted Word or
+   PowerPoint file, renders at scale 2.0. A page whose longest side would
+   pass 4,096 px (`MAX_RENDER_SIDE_PX`) at its scale, such as an A0 sheet,
    renders at the scale that fits it, so libwebp's 16,383 px limit and a huge
    bitmap are never reached; a Pillow or pdfium failure is `ConversionError`
    naming the file. libpdfium is not thread-safe, so every pdfium call runs
@@ -161,7 +169,8 @@ moved. Each PDF, Word and PowerPoint file follows one path:
    pdfium or any model call runs. With a build cache, the rendered pages and
    that metadata date are stored per source (see Provider calls) and a later
    build of the same bytes runs neither LibreOffice nor pdfium.
-2. **Transcribe.** `gpt-6.1-sol` at low reasoning effort receives the page
+2. **Transcribe.** The routed reading model (see Model routing) at low
+   reasoning effort receives the page
    image, the native text, and the tail of the previous page's transcript. It
    returns blocks (`heading`, `paragraph`, `table`, `callout`) and visual
    transcripts for charts, maps and figures. The image decides what the page
@@ -453,8 +462,8 @@ moved. Each PDF, Word and PowerPoint file follows one path:
    pieces keep every row. A table the section split cut between rows over
    sections of one heading path is abridged as one table, even with a page's
    visual between its pieces, while two tables that only share a header stay
-   two; a section of nothing but left-out rows is not shown. Then
-   `gpt-6.1-sol` at low effort reads each batch (`observe`). It returns the
+   two; a section of nothing but left-out rows is not shown. Then the routed
+   reading model (see Model routing) at low effort reads each batch (`observe`). It returns the
    title, date, deliverable type (free text, such as "technical memorandum"
    or "campaign brief"), summary, the attributes the document states about
    itself (named `reference`, `status`, `client`, `site`, `author` and
@@ -478,7 +487,8 @@ moved. Each PDF, Word and PowerPoint file follows one path:
    attributes is a complete reading. A placeholder date answer such as `none` or
    `not stated` counts as no printed date. A document with several batches
    has its terms and attributes unioned in code, and one
-   `consolidate_card` request (low effort) writes its single title, date,
+   `consolidate_card` request (`gpt-6.1-sol` under every routing preset, low
+   effort) writes its single title, date,
    deliverable type and summary from the batch headers. The date it keeps is
    always one a batch reported as printed, as that batch wrote it: the
    reported date its answer names (the same text, the same text once folded,
@@ -574,12 +584,18 @@ note verbatim. No step caps how many deliverable types a corpus has.
    and `canonicalise_facets`, medium effort). Every citable document becomes a one-line digest:
    `doc_id | path | format | date | observed type | title | summary |
    stated attributes`, each field cut (path 160, type 80, title 120, summary
-   180 and attributes 120 characters). Digests are packed in path order into
-   batches of at most 44,000 characters (`MAX_ORGANISE_BATCH_CHARS`), so a
-   corpus of about 150 documents is one batch and a larger one several. Each
-   batch request also holds the curator notes and the folders that hold a
-   document of the batch or no citable document at all, shallowest first, up
-   to 12,000 characters. It returns up to six facets and one entry for every
+   180 and attributes 120 characters). Digests are packed into batches of at
+   most 44,000 characters (`MAX_ORGANISE_BATCH_CHARS`), so a corpus of about
+   150 documents is one batch and a larger one several. Packing visits the
+   digests by relative position within their top-level folder (root files
+   form one group), with a deterministic per-folder stagger so single-document
+   folders do not all land at the same position; each folder is therefore
+   spread across the batches, without a guarantee that every batch holds
+   every folder. A corpus that fits
+   one batch keeps path order, and each batch lists its digests in path
+   order. Each batch request also holds the curator notes and the folders
+   that hold a document of the batch or only curator notes, shallowest
+   first, up to 12,000 characters. It returns up to six facets and one entry for every
    document of the batch: its deliverable type, whether it is feedback, and,
    for a feedback document, the types of deliverable it reviews. A feedback
    document keeps its own deliverable type, so it can be drafted as that type.
@@ -697,7 +713,18 @@ note verbatim. No step caps how many deliverable types a corpus has.
    cluster are cut and every request stays well within the prompt bound. A
    representative whose every pair was dropped joins no component and is
    its own family (`sole`, or with its byte-identical copies) without a request.
-   Each component of two or more representatives is one structured request
+   Each component of two or more representatives is first screened by one
+   `judge` call (`screen_version_components`, `gpt-6-luna` on Decisions,
+   under every routing preset) over the same text as its partition request,
+   with one predicate: whether at least one pair of its documents could
+   plausibly be versions of one deliverable. A probability below 0.05
+   (`VERSION_SCREEN_THRESHOLD`) makes each representative its own family,
+   keeping its byte-identical copies, and sends no partition request; a
+   probability of 0.05 or more, or a refusal, sends the component to
+   `partition_versions`. Refusals count in `judge_refusals` under
+   `screen_version_components`. A provider failure of the screen propagates
+   like any other provider error.
+   Each component that passes the screen is one structured request
    whose text depends only on that component, so the build cache keys each
    component on its own. It holds a compact card per document (path,
    format, page count, the date with its basis: `printed`, `printed, not
@@ -867,8 +894,10 @@ note verbatim. No step caps how many deliverable types a corpus has.
    six of its top-level sections as citation tokens. The catalog fits 60,000
    characters (`MAX_GUIDE_CATALOG_CHARS`) and the whole request text 72,000
    (`MAX_GUIDE_TEXT_CHARS`), rerun feedback included: as the corpus grows, entries drop headings, then
-   shorten their summaries and titles, and past that the catalog lists
-   entries in path order and counts the rest. Every bracketed `[doc_...]`
+   shorten their summaries and titles, and past that the catalog selects
+   entries in rounds, one per top-level folder per round (root files form one
+   group), while they fit, lists the selected entries in path order and
+   counts the rest. Every bracketed `[doc_...]`
    token must have the exact form `[doc_a1b2c3d4e5:doc_a1b2c3d4e5_sec_001]`,
    the section belonging to the document named before it, and resolve to a
    section of a citable document, and at least one valid citation is required
@@ -918,7 +947,8 @@ harness, and the single owner of retry policy; the SDK clients run with
 owns its prompt, output schema and reasoning effort; the gateway owns
 transport. Model IDs are constants in `llm.py`: `DEFAULT_MODEL`
 (`gpt-6.1-sol`), `DECISION_MODEL` (`gpt-6-luna`) and `text-embedding-3-large`
-at 1,536 dimensions. The CLI has no model options.
+at 1,536 dimensions, and `gpt-6.1-terra` for routed reading (see Model
+routing). The CLI has no option that names a model.
 
 - `run` sends one structured `responses.parse` call with the request's
   `reasoning.effort`.
@@ -955,9 +985,10 @@ at 1,536 dimensions. The CLI has no model options.
 - Rate-limit, connection, timeout and server errors are retried, up to five
   attempts per operation, waiting 2, 5, 12 and 25 s or the provider's
   `Retry-After` (a value that is not a finite number is ignored). All attempts
-  share one deadline (600 s for builds, 60 s for query embedding in `search`
-  and `serve`), and each request's timeout (180 s, or 30 s for queries) is
-  capped by the time left. A wait that would pass the deadline raises
+  share one deadline (600 s for non-Flex build calls, 60 s for query embedding
+  in `search` and `serve`), and each request's timeout (180 s for non-Flex
+  build calls, or 30 s for queries) is capped by the time left. Flex calls use
+  longer limits; see [Model routing](#model-routing). A wait that would pass the deadline raises
   `ProviderError` at once, and no attempt starts after it. An agent turn's
   whole attempt, not only each socket read, ends at the deadline. The spend
   limit is checked before every attempt.
@@ -978,12 +1009,13 @@ at 1,536 dimensions. The CLI has no model options.
 keyed by SHA-256 of the call's inputs:
 
 - `run`: operation, model, effort, instructions, text, output schema and the
-  image hash;
+  image hash, but not the service tier, so a response is reused across
+  routing presets and tiers whenever the same model saw the same inputs;
 - `judge`: operation, decision model, evidence and predicates;
 - embeddings: model, dimensions and the batch's texts.
 
-A rebuild of an unchanged corpus with the same cache makes no provider
-requests: every collection that reaches a prompt or a cache key is in a
+A rebuild of an unchanged corpus with the same cache, Arkive version and
+routing preset makes no provider requests: every collection that reaches a prompt or a cache key is in a
 canonical sorted order, and concurrent results are gathered in submission
 order. Adding a file requests the reading of that file only; induction and
 the embeddings are requested again because the corpus changed. A request with
@@ -998,7 +1030,7 @@ The same file is the compiler's render cache (`RenderCache`): the table
 `page_render_cache` holds each rendered source's pages (native text and WebP
 bytes, numbered 1..N), and `page_render_meta` holds one row per source with its
 page count and its file's metadata date, written in the same transaction. Both
-are keyed by SHA-256 of `RENDER_CACHE_REVISION`, the source format, the source
+are keyed by SHA-256 of the format's render cache revision, the source format, the source
 bytes' SHA-256, the render scale, the WebP quality and the side limit. An
 entry is a miss, and is replaced, when its metadata row is missing, its pages
 are not exactly 1..page count, or a value has the wrong type, an image is not
@@ -1010,16 +1042,65 @@ recorded in `build_settings` (`rendering`). Closing the cache closes its
 connection; SQLite checkpoints the write-ahead log when the last connection
 closes.
 
-Every provider response adds its operation, model, input, cached-input and
-output tokens to a `UsageMeter`, which estimates USD from Standard-tier list
-prices in `llm.PRICES` (`gpt-6.1-sol`, `gpt-6-luna` on Decisions, and
-`text-embedding-3-large`; the long-context surcharge is not modelled).
-`build` prints the totals. With `--max-cost`, no provider call starts once the
+Every provider response adds its operation, model, the service tier it was
+charged at, and its input, cached-input, cache-write and output tokens
+to a `UsageMeter`. The meter estimates USD from the list prices in
+`llm.PRICES` (`gpt-6.1-sol`, `gpt-6.1-terra`, `gpt-6-luna` on Decisions,
+and `text-embedding-3-large`), at half price for a Flex response, with cache
+writes priced by retention (1.25x input for 30 minutes, 2.5x for 12 hours);
+the long-context surcharge is not modelled. `build` prints the totals and
+one row per operation, model and tier. Each run starts a fresh meter, so a rerun
+after an interruption counts only its own calls against `--max-cost`. With `--max-cost`, no provider call starts once the
 estimate has reached the limit: it raises `BudgetExceededError`, a
 `ProviderError`, and `build` exits with an error after printing the totals.
 Calls already in flight can take the total past the limit. If the last request
 takes the estimate past the limit, the build finishes normally. A spend limit with a
 model that has no price is refused when the gateway is constructed.
+
+### Model routing
+
+`build` resolves two independent settings, each from its option, else the
+process environment, else the working directory's `.env` (loaded without
+overriding the environment), else its default. No other command reads them.
+
+- `--routing` / `ARKIVE_ROUTING`: `quality` (default), `balanced` or
+  `economy`.
+- `--service-tier` / `ARKIVE_SERVICE_TIER`: `standard` (default) or `flex`.
+
+The routing preset selects the model of `transcribe_page` and `observe` per
+source file and changes nothing else. `cli.build` passes `compile_corpus` a
+`ReaderRouting` (`compiler.py`) for `balanced` or `economy`: a second
+`OpenAIGateway` on `gpt-6.1-terra` that shares the build cache, meter and
+service tier, and the routes it reads, `textless_pdf` for both presets and
+`md` for `economy`. `read_document` picks the `textless_pdf` route for an
+original `.pdf` whose rendered pages have no non-whitespace native text;
+`consolidate_card` stays on the primary gateway. [Model routing and service
+tier](appendices/build-and-parsing.md#model-routing-and-service-tier) in
+Appendix A has the operator table. The test reads the whole file and is
+independent of the per-page image-only rendering rule. Every reasoning
+effort, the fidelity gate and its high-effort retry (on the same model) are
+unchanged; a page with no native text has no anchors, so the gate has
+nothing to check. Every other operation keeps its model, and curator notes
+still take no model call. `build_settings` adds `routing` (the preset),
+`reader_model_overrides` (route to model, empty for `quality`), `service_tier`
+and `rendering.single_raster_pdf`; no stored table or column changes, so snapshots built before
+routing still open.
+
+The build gateways send an explicit `service_tier` on Responses generation
+calls (`run`) only: `default` for `standard` and `flex` for `flex`.
+Evaluation gateways send none. `judge` and embeddings never send a tier.
+A Flex attempt times out after 900 s (`FLEX_REQUEST_TIMEOUT_SECONDS`) and
+its attempts share a 1,800 s deadline (`FLEX_DEADLINE_SECONDS`) under the
+same retry policy. A response served at a tier other than the one requested
+is metered at the served tier and then raises `ProviderError`. A tier with
+no price (neither `default` nor `flex`) keeps its valid token usage in a row
+marked `unknown`, which the estimate excludes; the usage summary reports
+`unpriced_tier_calls` and the summary line shows `incomplete pricing` before
+the call raises `ProviderError`. Usage whose total tokens disagree with its
+input and output counts raises `ProviderError` unmetered.
+No call is resent at the Standard tier automatically; the
+operator can rerun with `--service-tier standard` and the same cache, which
+reuses every stored response whose key is unchanged.
 
 ## Snapshot file
 
@@ -1036,7 +1117,7 @@ Tables (schema version `7.0`):
 
 | Table | Contents |
 | --- | --- |
-| `corpus_meta` | `schema_version`, `topic`, `title`, `created_at`, `corpus_fingerprint`, `arkive_version`, `embedding_model`, `embedding_dimensions`, `guide_markdown`, `build_settings` (JSON: the model IDs and the effort of each operation) and `build_report` (JSON, as printed by `build`). |
+| `corpus_meta` | `schema_version`, `topic`, `title`, `created_at`, `corpus_fingerprint`, `arkive_version`, `embedding_model`, `embedding_dimensions`, `guide_markdown`, `build_settings` (JSON: the gateway's models and service tier, `routing`, `reader_model_overrides`, `efforts` per operation and `rendering`) and `build_report` (JSON, as printed by `build`). |
 | `curator_notes` | Verbatim `AGENTS.md` files with their path. |
 | `documents` | One row per source file: `doc_id`, `ordinal` (path order), `rel_path`, `sha256`, `format`, `title`, `doc_date` (as printed, or the metadata date), `doc_date_iso` and `doc_date_basis` (`printed` or `metadata`; both null or both set, and when set `doc_date` agrees: a metadata date's `doc_date` is `doc_date_iso`, and a printed one parses to it), `deliverable_type` (canonical; a curator note's card type), `summary`, `page_count`, `is_curator_note`, `is_feedback`, `feedback_for_json`, `family_id`, `version_status` (`sole`, `latest`, `superseded` or `unordered`) and `superseded_by` (set exactly when superseded). |
 | `deliverable_types` | Each canonical type with its order and description. |

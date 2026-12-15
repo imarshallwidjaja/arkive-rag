@@ -13,7 +13,7 @@ Arkive sends document content to OpenAI only while it builds a snapshot. After t
 | Situation | Sent to OpenAI | Stays local |
 | --- | --- | --- |
 | **First build** | Page images and page text, to transcribe them. Document sections, including the text of Excel and HTML files, to summarise them. Folder names, `AGENTS.md` notes and document summaries, to organise the collection. Text passages, to compute embeddings (numeric vectors used for meaning-based search). | Source files, rendered pages, and the finished snapshot. |
-| **Rebuild of an unchanged folder with a build cache** | Nothing. The cache answers every request. | Everything. |
+| **Rebuild of an unchanged folder with a build cache** | Nothing, when the cache already holds an answer for every request. A different routing preset, or an Arkive version that renders pages or words its requests differently, sends the affected content again. | Everything else. |
 | **Serving with an API key** | The text of each search query, and the first 8,000 characters of the project facts given for a draft, to compute embeddings. No document content is sent. | The snapshot and every tool result. |
 | **Serving without an API key** | Nothing. Every tool except meaning-based search works. | Everything. |
 
@@ -35,17 +35,24 @@ When you attach a public GitHub skill, Arkive requests the repository ref, tree 
 
 ## Cost and spending limits
 
-Arkive uses three fixed OpenAI models:
+Arkive uses four fixed OpenAI models:
 
-- `gpt-6.1-sol` reads pages, describes each document, decides which documents are versions of one deliverable, and writes summaries. Version decisions use this larger model because a wrong latest version would hide the issued document from later answers.
-- `gpt-6-luna` answers yes/no checks, such as whether a quote supports a reviewer lesson.
+- `gpt-6.1-sol` reads pages and describes each document by default. It also proposes filters and document types, splits groups of similar documents that pass a first screening into versions of one deliverable, extracts reviewer lessons, and writes the glossary and guide. Version decisions use this larger model because a wrong latest version would hide the issued document from later answers.
+- `gpt-6.1-terra` is a cheaper model. A lower-cost routing preset uses it to read PDFs that have no text layer on any page, and optionally to describe Markdown files.
+- `gpt-6-luna` answers yes/no checks, such as whether a quote supports a reviewer lesson. It also rules out groups of similar documents that are clearly not versions of one deliverable, so the larger model sees only the groups that might be.
 - `text-embedding-3-large` computes the vectors for meaning-based search.
 
 [Appendix B](appendices/mcp-tools-and-drafting.md#models-prices-and-cost-growth) lists the price per million tokens of each model.
 
-**Spending limit.** `arkive-rag build` and the evaluation runner accept `--max-cost <USD>`. Once the estimated spend reaches the limit, no new paid call starts. Calls already in progress can finish and take the total past the limit. The estimate leaves out OpenAI's surcharge for very long prompts. Each build prints its calls, tokens and estimated cost.
+**Routing presets.** `arkive-rag build --routing` chooses which model reads each file. The default, `quality`, uses `gpt-6.1-sol` for every file. `balanced` uses `gpt-6.1-terra` for a PDF only when no page of the whole file has a text layer. A single page with text, even a short stamp or an OCR layer, keeps the file on `gpt-6.1-sol`. `economy` also describes Markdown files with `gpt-6.1-terra`. No preset changes the model of any other step. Arkive checks a transcript's numbers and filenames against the page's own text, so pages without text go unchecked under every preset.
 
-**Measured build costs.** These come from metered builds of the fictional collections tracked in this repository:
+**Flex tier.** `arkive-rag build --service-tier flex` asks OpenAI for its Flex tier on the calls that generate text, which halves their price but can be slower. Yes/no checks and embeddings stay at the Standard price. `standard` is the default. If OpenAI cannot serve a Flex call after a few retries, the build stops with an error and does not resend the call at Standard. To finish at Standard, rerun with `--service-tier standard`, the same `--cache` and the same routing preset. The rerun reuses every stored answer whose request is unchanged.
+
+You can also set both choices with the `ARKIVE_ROUTING` and `ARKIVE_SERVICE_TIER` variables, in your shell or in a `.env` file in the working directory. A command-line option wins over both. [Model routing and service tier](appendices/build-and-parsing.md#model-routing-and-service-tier) in Appendix A gives the exact rules.
+
+**Spending limit.** `arkive-rag build` and the evaluation runner accept `--max-cost <USD>`. Once the estimated spend reaches the limit, no new paid call starts. Calls already in progress can finish and take the total past the limit. The estimate leaves out OpenAI's surcharge for very long prompts. Each build prints its calls, tokens and estimated cost, with the cost of each step. The estimate uses the tier OpenAI reports for each call and counts prompt-cache writes. A call served at a different tier than requested is charged at the served tier, and the build then stops with an error. A call served at a tier Arkive has no price for also stops the build; its tokens are counted but left out of the estimate, and the usage line says that pricing is incomplete. The estimate starts at zero for each run, so the limit applies to each run separately.
+
+**Measured build costs.** These come from metered builds of the fictional collections tracked in this repository. They were measured before routing presets, the Flex tier and the later changes to rendering, organising and cost metering, when every generating call used `gpt-6.1-sol` at the Standard price. They have not been repeated since:
 
 | Build | Paid calls | Cost |
 | --- | --- | --- |
@@ -53,7 +60,7 @@ Arkive uses three fixed OpenAI models:
 | Rebuild of the same archive with no changes, using the build cache | 0 | $0.00 |
 | First build of a 9-file collection (`creator-campaigns`, `coastal-survey-projects` or `acoustic-consultancy-files`) | 31 to 42 | $0.18 to $0.37 |
 
-Reading pages and describing each document make up most of the cost of the large archive, so build cost grows mainly with the number of rendered pages and the amount of document text. Adding one file to a cached build reads only that file and repeats the collection-wide pass. On the previous version, adding a 127th Markdown file this way cost $0.28.
+Reading pages and describing each document make up most of the cost of the large archive, so build cost grows mainly with the number of rendered pages and the amount of document text. Adding one file to a cached build reads only that file and repeats the collection-wide pass, as long as the cache holds the earlier requests. On the previous version, adding a 127th Markdown file this way cost $0.28.
 
 **Serving costs.** The local server costs nothing to run beyond the optional query embeddings. The remote server also runs on a paid host, which bills the service, the snapshot's storage and any volume; [Serving a snapshot remotely](remote-serving.md#data-sent-off-the-server-and-cost) describes those costs. Neither server has a spending limit on query embeddings.
 

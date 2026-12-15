@@ -88,18 +88,21 @@ With `"current"`, a document superseded by another document in scope is left out
 
 ## Models, prices and cost growth
 
-Arkive uses three fixed OpenAI models. Each snapshot records the exact model IDs and reasoning efforts it was built with, which `arkive-rag inspect` prints. The prices below are the standard list prices that Arkive's cost estimate uses, in USD per million tokens.
+Arkive uses four fixed OpenAI models. Each snapshot records its routing preset, its service tier, the model each routed file type uses instead of `gpt-6.1-sol`, and each step's reasoning effort, which `arkive-rag inspect` prints. The prices below are the Standard-tier list prices that Arkive's cost estimate uses, in USD per million tokens.
 
-| Model | Input / cached input / output | Used by `build` | Used by `serve` |
-| --- | --- | --- | --- |
-| `gpt-6.1-sol` | $2.00 / $0.10 / $10.00 | Page transcription (low effort, high on a retry), document records, filters and types, version groups, reviewer lessons, glossary, guide | Never |
-| `gpt-6-luna` | $0.10 / $0.01 / $0.00 | Text-based filter values and the glossary and lesson support checks, through OpenAI's Decisions API | Never |
-| `text-embedding-3-large` | $0.13 input | Chunk vectors, 1,536 dimensions, in batches | One query embedding per `search` or `prepare_draft` call |
+| Model | Input / cached input / output | Prompt-cache writes (30-minute / 12-hour retention) | Used by `build` | Used by `serve` |
+| --- | --- | --- | --- | --- |
+| `gpt-6.1-sol` | $2.00 / $0.10 / $10.00 | $2.50 / $5.00 | Every generating step under the `quality` preset. Under the other presets, every step except the transcription and records that the preset sends to `gpt-6.1-terra`. | Never |
+| `gpt-6.1-terra` | $1.00 / $0.05 / $5.00 | $1.25 / $2.50 | Page transcription and records of PDFs with no text layer on any page under `balanced` and `economy`, and records of Markdown files under `economy` | Never |
+| `gpt-6-luna` | $0.10 / $0.01 / $0.00 | $0.125 (30-minute, metered; no extended retention requested) | Text-based filter values, version-group screening, and the glossary and lesson support checks, through OpenAI's Decisions API | Never |
+| `text-embedding-3-large` | $0.13 input | None | Chunk vectors, 1,536 dimensions, in batches | One query embedding per `search` or `prepare_draft` call |
 
-Measured on the fictional example collections with the current version, cost grows as follows:
+With `--service-tier flex`, generation calls to `gpt-6.1-sol` and `gpt-6.1-terra` that OpenAI serves at the Flex tier cost half of these prices. Decisions calls and embeddings stay at Standard. The estimate uses the tier that OpenAI reports for each response. [Model routing and service tier](build-and-parsing.md#model-routing-and-service-tier) in Appendix A gives the presets and the Flex rules.
 
-- **First build.** Page transcription and the per-document records make up most of the cost, so it grows mainly with rendered pages and document text. The 126-file `structural-monitoring-consultancy` archive cost $4.67, and each 9-file collection $0.18 to $0.37. [Metered build cost](evaluation-benchmarks.md#metered-build-cost) breaks this down by step.
-- **Cached rebuild.** Rebuilding an unchanged folder with `--cache` makes no paid call. An added file is read on its own, and the collection-wide organising pass runs again.
+The measurements below come from the fictional example collections. They were made before routing presets, the Flex tier and the later changes to rendering, organising and cost metering, when every generating call used `gpt-6.1-sol` at Standard tier. They have not been repeated since:
+
+- **First build.** Page transcription and the per-document records make up most of the cost, so it grows mainly with rendered pages and document text. The 126-file `structural-monitoring-consultancy` archive cost $4.67, and each 9-file collection $0.18 to $0.37. [Metered build cost](evaluation-benchmarks.md#metered-build-cost) breaks this down by step. The `balanced` and `economy` presets move work to the cheaper `gpt-6.1-terra` only for PDFs with no text layer on any page and, under `economy`, Markdown files, so a collection with neither costs the same under every preset.
+- **Cached rebuild.** A rebuild with `--cache` makes no paid call when the cache holds a response for every request. An added file is read on its own, and the collection-wide organising pass runs again. [Model calls during a build](build-and-parsing.md#model-calls-during-a-build) lists what makes a request miss the cache.
 - **Tokens while serving.** Every result is capped, so the tokens behind a single answer grow slowly with the size of the archive. Long drafting is the exception: an assistant matching a long report's house wording reads many sections. [Drafting tests](evaluation-benchmarks.md#drafting-tests) gives the token counts.
 
-`arkive-rag build` and `python -m evals.run` accept `--max-cost <USD>`. No new paid call starts once the estimated spend reaches the limit. Calls already in progress can finish past it, and the estimate leaves out OpenAI's surcharge for very long prompts.
+`arkive-rag build` and `python -m evals.run` accept `--max-cost <USD>`. No new paid call starts once the estimated spend reaches the limit. Calls already in progress can finish past it, the estimate leaves out OpenAI's surcharge for very long prompts, and each run starts its estimate at zero.

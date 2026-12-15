@@ -12,6 +12,8 @@ The build turns a folder of PDF (`.pdf`), Word (`.docx`), PowerPoint (`.pptx`), 
 
 [Open the interactive diagram](../assets/build-pipeline.html)
 
+The diagram shows the default `quality` route. [Model routing and service tier](#model-routing-and-service-tier) lists the steps a routing preset changes.
+
 ## Reading each document
 
 Reading runs on several files at once (four by default, set with `--max-concurrency`). The result for a file depends only on its bytes and format, so cached results stay valid when other files are added, moved or removed.
@@ -44,7 +46,9 @@ Arkive then adds content from the file's own structure to the page that holds th
 
 A PowerPoint slide's native chart becomes a table under a `Chart: <title>` line. Hidden slides are skipped, as LibreOffice skips them. Annotations are stored as their own search chunks. A fact the document states about itself never counts when its quote appears only in an annotation or a chart description.
 
-Each PDF page is rendered at twice its size as a WebP image, with its longest side capped at 4,096 pixels, and its text layer is extracted. With `--cache`, rendered pages and metadata dates are stored by the hash of the source file, so rebuilding an unchanged folder renders no pages and opens neither LibreOffice nor the PDF renderer.
+Each PDF page is rendered at twice its size as a WebP image, with its longest side capped at 4,096 pixels, and its text layer is extracted. A page of an original PDF that has no text layer and holds one raster image covering the whole page is rendered at that image's own resolution instead, within the same 4,096-pixel cap. Pages with text, several images or drawn content, pages whose layout Arkive cannot classify, and every page of a converted Word or PowerPoint file render at twice their size. This rule looks at each page on its own and does not depend on the routing preset.
+
+With `--cache`, rendered pages and metadata dates are stored under the hash of the source file and the rendering rules. When the cache holds a file's pages for the current rules, a rebuild renders none of them and opens neither LibreOffice nor the PDF renderer. A change to the rendering rules makes the affected files render again.
 
 ### Excel workbooks and HTML pages
 
@@ -57,18 +61,18 @@ Their text is split into sections the same way as a Markdown file, and each sect
 
 ### Page transcription and checks
 
-For each rendered page, `gpt-6.1-sol` at low reasoning effort receives the page image, the page's text layer, and the last 1,200 characters transcribed from the previous page. It returns headings, paragraphs, tables and lists, plus separate descriptions of charts, maps and diagrams. The request asks the model to transcribe values that exist only inside a chart image into that description.
+For each rendered page, the model that the [routing preset](#model-routing-and-service-tier) selects, at low reasoning effort, receives the page image, the page's text layer, and the last 1,200 characters transcribed from the previous page. It returns headings, paragraphs, tables and lists, plus separate descriptions of charts, maps and diagrams. The request asks the model to transcribe values that exist only inside a chart image into that description.
 
 Two checks guard each page:
 
-1. **Numbers and filenames survive.** Arkive collects numbers, measurements and data filenames from the page's text layer and checks that the transcript keeps them. When the transcript misses any filename, or misses more than a small share of the numbers, Arkive transcribes the page once more at high effort and names the missing values in the request. [Reading](../architecture.md#reading) gives the exact thresholds. If the retry still misses a filename or too many numbers, the build stops with an error that names the file, page and missing values. When a retry changes the end of a page's transcript, the next page is transcribed again, and this stops at the first page whose ending is unchanged.
+1. **Numbers and filenames survive.** Arkive collects numbers, measurements and data filenames from the page's text layer and checks that the transcript keeps them. When the transcript misses any filename, or misses more than a small share of the numbers, Arkive transcribes the page once more at high effort, with the same model, and names the missing values in the request. A page with no text layer has no numbers or filenames to check. [Reading](../architecture.md#reading) gives the exact thresholds. If the retry still misses a filename or too many numbers, the build stops with an error that names the file, page and missing values. When a retry changes the end of a page's transcript, the next page is transcribed again, and this stops at the first page whose ending is unchanged.
 2. **Sections and tables join across pages.** Arkive builds sections from the headings, each with its heading path and page range. A paragraph or table that continues across a page break is joined to its first part. A table row cut in the middle of a cell is rejoined cell by cell, and each row remembers the pages it came from.
 
 A section longer than 32,000 characters is split into consecutive sections with the same heading path, cut between paragraphs, tables and other blocks. A single block too large for one section is sliced: a table on row boundaries with its header rows repeated, a chart description or annotation at line breaks with its title repeated on each slice, and a code block closed at the end of one slice and reopened at the start of the next. Each section is then cut into search chunks of up to 6,000 characters, of five kinds: prose, table, chart description, annotation and curator note. The section itself stays whole for reading.
 
 ### Document records
 
-`gpt-6.1-sol` at low effort reads each document's sections, in batches for a long document, and records:
+The model that the routing preset selects, at low effort, reads each document's sections, in batches for a long document, and records:
 
 - its title, printed date, proposed document type and summary;
 - the facts it states about itself, such as its reference, client, site, status, author and instruments;
@@ -80,17 +84,17 @@ Every fact and term must come with a quote. Arkive looks for each quote in the d
 
 This pass runs once over the whole collection, using the model's record of each document, the folder paths and the `AGENTS.md` notes. Every prompt in this pass stays within 90,000 characters (about 30,000 tokens), so a large archive never overflows the model's context window.
 
-1. **Filters and document types.** Document digests go to the model in batches of up to 44,000 characters. The model proposes up to 6 filters suited to the collection and gives each document a type. A filter either follows the folder structure, such as one folder per project, or comes from what the documents say. A review is marked as feedback on the types it reviews and keeps its own type. Arkive maps each proposed type label to one canonical type and merges equivalent filters and values, keeping at most 6 filters. The number of types is not capped.
+1. **Filters and document types.** Document digests go to the model in batches of up to 44,000 characters. A collection that fits one batch is sent in path order. When it needs several batches, Arkive spreads each top-level folder's documents across them by their position within that folder, instead of filling batches in path order. Files at the top of the collection count as one folder. Each batch still lists its documents in path order. The model proposes up to 6 filters suited to the collection and gives each document a type. A filter either follows the folder structure, such as one folder per project, or comes from what the documents say. A review is marked as feedback on the types it reviews and keeps its own type. Arkive maps each proposed type label to one canonical type and merges equivalent filters and values, keeping at most 6 filters. The number of types is not capped.
 
    Type lists over 60,000 characters and filter proposals over 54,000 characters take extra requests in batches of up to 160 items. Independent batches run in parallel under `--max-concurrency`. For large filter lists, the model selects the filters and groups their numbered values.
 
    Before batching values and again when combining the answers, Arkive joins matching names and links each alias to any value with that name. It ignores differences in case and dash style. A shared abbreviation alone leaves the values separate. Arkive drops aliases that still refer to several values. Each group keeps all its folders. Folder paths that differ only in case give one alias when they belong to the same value and no other value claims that spelling.
 2. **Assigning filter values.** Values of a folder-based filter come from folder names. For a text-based filter, `gpt-6-luna` decides each document's value from its record and outline. Values no document uses, and filters with fewer than two used values, are removed and listed in the build report.
-3. **Version groups.** Arkive pairs documents that share many identical four-word sequences, or whose titles and filenames overlap within one type. Text shared by more than 12 documents is ignored, because it is boilerplate. Pairs join documents into groups of at most 16. A weaker pair that would make a group larger is dropped and counted in the build report. For each group, one `gpt-6.1-sol` request splits the documents into sets of versions of one deliverable. It names a latest version only when one clearly replaces the others, and a file's saved date never proves that. The latest version is marked `latest` and the others `superseded`. When the order is unclear, every version is marked `unordered`.
+3. **Version groups.** Arkive pairs documents that share many identical four-word sequences, or whose titles and filenames overlap within one type. Text shared by more than 12 documents is ignored, because it is boilerplate. Pairs join documents into groups of at most 16. A weaker pair that would make a group larger is dropped and counted in the build report. Byte-identical copies are grouped without a model call. Only these candidate groups are screened. For each one, `gpt-6-luna` first estimates whether any pair of its documents could be versions of one deliverable. When the probability is below 0.05, each document stays on its own, together with any byte-identical copies, and no further request is made. Otherwise, or when the screen is refused, one `gpt-6.1-sol` request splits the documents into sets of versions of one deliverable. It names a latest version only when one clearly replaces the others, and a file's saved date never proves that. The latest version is marked `latest` and the others `superseded`. When the order is unclear, every version is marked `unordered`.
 4. **Reviewer lessons.** For each feedback document, `gpt-6.1-sol` extracts lessons for future work, each with a quote. Arkive finds each quote in a section, and `gpt-6-luna` confirms the section's lessons in one request. Unconfirmed lessons are dropped and counted in the build report.
 5. **Glossary.** The terms each document uses become glossary entries with cited meanings. `gpt-6-luna` checks each proposed definition against its cited evidence, and an unsupported definition is left empty. An empty definition means only that the cited evidence did not establish one. The collection may still define the term elsewhere.
 6. **Standard wording.** Without a model call, Arkive compares the paragraphs, list items and table header rows of every document, and groups those that appear in more than one document. It keeps a sample of the matching text from each document that holds it.
-7. **Collection guide.** `gpt-6.1-sol` writes a 4,000 to 8,000 character overview of the collection from its documents, filters, types, glossary and notes. The hard limit is 16,000 characters. Arkive checks that every citation in the guide points to a real section of the document it names.
+7. **Collection guide.** `gpt-6.1-sol` writes a 4,000 to 8,000 character overview of the collection from its documents, filters, types, glossary and notes. The hard limit is 16,000 characters. When the list of documents shown to the model is too long even with short entries, it takes one document from each top-level folder in turn until the list is full, shows them in path order and counts the rest. Arkive checks that every citation in the guide points to a real section of the document it names.
 
 ## Storing the snapshot
 
@@ -115,27 +119,69 @@ A snapshot holds:
 
 | Step | Model | Calls |
 | --- | --- | --- |
-| Page transcription | `gpt-6.1-sol`, low effort (high on a retry) | One per rendered page. |
-| Recording each document | `gpt-6.1-sol`, low effort | One per batch of a document's sections, plus one to merge the batches of a long document. |
-| Filters, type merging, version groups, glossary, guide | `gpt-6.1-sol`, medium effort | Filters once per batch of digests; filter merging, type merging and the guide once per collection; one per version group; the glossary once per batch of terms. |
+| Page transcription | Set by the routing preset, low effort (high on a retry) | One per rendered page. |
+| Recording each document | Set by the routing preset, low effort | One per batch of a document's sections. |
+| Merging a long document's record | `gpt-6.1-sol`, low effort | One per document whose sections took more than one batch. |
+| Filters, type merging, version groups, glossary, guide | `gpt-6.1-sol`, medium effort | Filters once per batch of digests; filter merging and type merging once per collection, or several batched requests for long lists; the guide once per collection; one per version group that screening does not rule out; the glossary once per batch of terms. |
 | Reviewer lessons | `gpt-6.1-sol`, low effort | One per batch of a feedback document's sections. |
-| Text-based filter values and support checks | `gpt-6-luna`, through OpenAI's Decisions API | One per document for text-based filters, one per glossary definition, and one per section that holds reviewer lessons. |
+| Text-based filter values, version-group screening and support checks | `gpt-6-luna`, through OpenAI's Decisions API | One per document for text-based filters, one per candidate version group, one per glossary definition, and one per section that holds reviewer lessons. |
 | Chunk vectors | `text-embedding-3-large` | In batches over the whole collection. |
 
-With `--cache`, every model response is stored under a hash of its inputs. Rebuilding an unchanged folder makes no paid calls. Adding a file reads only that file. The organising pass is requested again because the collection changed, but any request whose inputs are identical is still answered from the cache.
+The counts are the baseline. Reruns after rejected output, high-effort transcription retries, and support checks split into several requests for size add calls.
 
-`build` prints the paid calls, tokens and estimated cost, then the build report. The report counts what the checks removed or could not confirm:
+With `--cache`, every model response is stored under a hash of its request. A generation request's hash covers the step, model, reasoning effort, instructions, text, output schema and any page image, and a page's text includes the end of the previous page's transcript. The service tier is not part of it, so a stored response is reused under either tier and under any routing preset that sends the same request to the same model. A Decisions request's hash covers the step, model, evidence and questions, and an embedding request's hash covers the model, dimensions and texts.
+
+A rebuild makes no paid calls only when the cache already holds a response for every request it makes. Anything that changes a request causes a miss: a new or edited file, a different routing preset, or an Arkive version that renders pages differently or words a request differently. A miss can change later requests too: a changed transcript can change the next page's request, the document's records and the organising pass. Adding a file reads only that file, and the organising pass is requested again because the collection changed. Requests whose inputs are still identical are answered from the cache.
+
+`build` prints the paid calls, tokens and estimated cost, with the cost of each step, then the build report. The report counts what the checks removed or could not confirm:
 
 - facts and terms dropped because their quote was not found (`discarded_unlocated_quotes`);
 - definitions and lessons the support checks did not confirm (`unsupported_definitions`, `dropped_feedback_lessons`);
-- yes/no questions the model refused (`judge_refusals`);
+- yes/no questions the model refused, per step, including version-group screens (`judge_refusals`);
 - removed filter values and filters (`pruned_facet_values`, `pruned_facets`);
 - `AGENTS.md` notes too long for a prompt to show in full (`truncated_curator_notes`);
 - version pairs dropped to keep groups small (`dropped_version_edges`).
 
+## Model routing and service tier
+
+`arkive-rag build` has two independent settings that change which model reads a document and how OpenAI bills generation calls. No other command accepts them.
+
+| Setting | Option | Environment variable | Values | Default |
+| --- | --- | --- | --- | --- |
+| Routing preset | `--routing` | `ARKIVE_ROUTING` | `quality`, `balanced`, `economy` | `quality` |
+| Service tier | `--service-tier` | `ARKIVE_SERVICE_TIER` | `standard`, `flex` | `standard` |
+
+For each setting, the command-line option wins. Without it, Arkive uses the variable from the shell environment, then the same variable in a `.env` file in the working directory, then the default.
+
+### Routing presets
+
+A preset selects a model only for page transcription and the per-document records. The choice depends on the source file:
+
+| Source file | `quality` | `balanced` | `economy` |
+| --- | --- | --- | --- |
+| Original PDF with no text layer on any page | `gpt-6.1-sol` | `gpt-6.1-terra` | `gpt-6.1-terra` |
+| Markdown file (records only, since Markdown has no pages) | `gpt-6.1-sol` | `gpt-6.1-sol` | `gpt-6.1-terra` |
+| Any other file, including a PDF with text on at least one page and every Word, PowerPoint, Excel and HTML file | `gpt-6.1-sol` | `gpt-6.1-sol` | `gpt-6.1-sol` |
+
+A PDF counts as having no text only when no page of the whole file has a text layer with a non-whitespace character. One page with text, even a short stamp or an OCR layer, routes the whole file as ordinary. This test is separate from the image-only rendering rule, which looks at each page.
+
+A preset changes nothing else. Reasoning efforts, the transcription checks and their retries, and the models of all other steps stay the same, and `AGENTS.md` notes are still read without a model call.
+
+The snapshot's build settings record the routing preset, the service tier, the model each routed file type uses instead of `gpt-6.1-sol`, each step's reasoning effort and the rendering settings, and `arkive-rag inspect` prints them. The preset changes no stored format, so snapshots built before presets existed still open and serve.
+
+### Service tier
+
+`standard`, the default, asks for OpenAI's Standard tier on every generation call. `flex` asks for the Flex tier on generation calls instead: page transcription, document records, and the organising steps that ask a model to write an answer. Flex costs half the Standard price per token and can respond more slowly. A Flex attempt may take up to 900 seconds and all attempts of one call share a 1,800-second deadline, against 180 and 600 seconds at Standard. Decisions API calls (text-based filter values and the yes/no checks) and search vectors always use Standard.
+
+When OpenAI cannot serve a Flex call, Arkive retries it a bounded number of times and then stops the build with an error. It never resends a call at Standard by itself. To finish such a build at Standard, rerun it with `--service-tier standard`, the same `--cache` and the same routing preset. The rerun reuses every stored response whose request is unchanged.
+
+### Cost estimate and spending limit
+
+The estimate prices each response at the tier OpenAI reports for it. When that differs from the tier Arkive asked for, the response is charged at the served tier and the build stops with an error. A tier Arkive has no price for also stops the build: its tokens are still counted, but the estimate leaves them out and the usage line says that pricing is incomplete. The estimate also counts tokens written to OpenAI's prompt cache. `build` prints the estimate of each step, model and tier. `--max-cost` stops new paid calls once the estimate reaches the limit. The estimate starts at zero for each run, so after an interrupted build the limit covers only the spend of the rerun.
+
 ## Worked example
 
-The file `archive/m2409-northbray-askern-viaduct/m2409-installation-and-baseline-report.docx`, in the 126-file fictional `structural-monitoring-consultancy` collection, shows what the three passes produce. The figures come from the metered first build of the collection on the current version.
+The file `archive/m2409-northbray-askern-viaduct/m2409-installation-and-baseline-report.docx`, in the 126-file fictional `structural-monitoring-consultancy` collection, shows what the three passes produce. The figures come from a metered first build of the collection made before routing presets, the Flex tier and the later changes to rendering, organising and cost metering. Every generating call then used `gpt-6.1-sol`. They have not been measured again since.
 
 1. **Identity and rendering.** The document's ID is `doc_4957546a24`. LibreOffice converts the Word file to PDF, and all 52 pages are rendered.
 2. **Transcription and sections.** Transcription and joining produce 86 sections, `doc_4957546a24_sec_001` to `doc_4957546a24_sec_086`, keeping the document-control tables and the instrument schedules that run over several pages.

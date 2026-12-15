@@ -1,6 +1,6 @@
 # Test results and known limits
 
-On a 126-file engineering archive, the current version of Arkive grouped all 5 multi-version documents correctly, and picked the right latest version for the 4 that have one, in three independent runs of its collection-organising step. It answered every current-value and version-history question correctly, and answered both questions that span many reports correctly in every run. For a long installation report, its drafts passed every rubric check and beat the raw files and plain chunk search in all 5 blind-judge rounds. Pasting the complete past reports into the prompt still produced the best long-report draft, at a similar token cost.
+On a 126-file engineering archive, Arkive grouped all 5 multi-version documents correctly, and picked the right latest version for the 4 that have one, in three independent runs of its collection-organising step. It answered every current-value and version-history question correctly, and answered both questions that span many reports correctly in every run. For a long installation report, its drafts passed every rubric check and beat the raw files and plain chunk search in all 5 blind-judge rounds. Pasting the complete past reports into the prompt still produced the best long-report draft, at a similar token cost.
 
 ## Test method
 
@@ -15,7 +15,7 @@ Each test gave the same AI model, `gpt-6.1-sol`, the same task with different to
 
 Answers were scored by phrase checks and by a separate model acting as a blind judge, which did not know which approach produced each answer. Most questions ran 3 times. The chart questions on the three small collections ran once. Each drafting test held one real document out of the collection, asked each approach to write it again from project notes, and compared the drafts with the held-out original over 5 rounds. A final check ran 13 scenarios in a real MCP client, OpenCode 2.3.0, inside fresh Docker containers.
 
-The results below are for the current version. [Appendix C](appendices/evaluation-benchmarks.md) gives every number, with the previous version's results as the baseline.
+The results below were measured before the build gained routing presets and the Flex tier, and before the later changes to page rendering, collection organising and cost metering. Every generating call in the build then used `gpt-6.1-sol`. The tests have not been run again since those changes. [Appendix C](appendices/evaluation-benchmarks.md) gives every number, with the previous version's results as the baseline.
 
 ## Main results
 
@@ -52,7 +52,7 @@ The tests measured these limits:
 
 - **Small collections.** Under about 10 short Markdown files, pasting two or three files into the prompt uses fewer tokens than the overhead of the MCP tools. On the 60-document table collection, raw files also answered every question, with fewer input tokens, because the matching rows were few enough to find with one text search.
 - **Very long reports.** Pasting the full 52-page report still won every blind-judge round for the long installation report. To reach its rubric score, the Arkive assistant read many extra sections and used about 495,000 input tokens over 5 rounds. That is close to the 541,000 used with pasted examples and more than the 298,000 used with raw files.
-- **Filters can differ between builds.** Arkive organises a large collection in batches. In two of the three organising runs on the 126-file archive, the project filter listed only the jobs from one batch, covering 23 of 124 documents. The third run covered 110. An assistant that asks for a project the filter lacks gets the list of valid values and can retry.
+- **Filters can differ between builds.** Arkive organises a large collection in batches. In two of the three organising runs on the 126-file archive, the project filter listed only the jobs from one batch, covering 23 of 124 documents. The third run covered 110. The organising step now spreads each top-level folder's documents across its batches, but these runs predate that change and it has not been measured. An assistant that asks for a project the filter lacks gets the list of valid values and can retry.
 - **Broad table queries.** A table query that mixes a column name with a value word, such as "Zone C Fail", also matches every table whose header contains "Zone". In two runs this returned 49 tables and raised input tokens about tenfold.
 - **Reproduced method text.** In the night-noise report, Arkive reproduced the house survey-method text even though the project notes did not mention it. The judge marked this down for discipline (7 out of 10, against 10 on the previous version) and confirmed that no other site's details leaked.
 - **Chart slides without a drawn chart.** In one of three runs on the messy deck, the slide image showed no drawn chart. The assistant viewed it and did not read the stored chart table in the same section.

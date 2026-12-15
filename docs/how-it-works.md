@@ -10,7 +10,7 @@ Arkive works in two steps. A one-time build reads every document in a folder and
 
 An engineer runs `arkive-rag build` on the prepared folder. The build does the work below and saves the result as one file.
 
-**Reads every page accurately.** Arkive converts Word and PowerPoint files to PDF and renders each page as an image. A vision model receives the image and the page's own text, and returns the headings, paragraphs and tables in reading order. It also writes out values that appear only in charts, maps and diagrams. Arkive checks that the numbers and filenames in the original text survive, and re-reads a page with more effort when they do not. A table that runs over a page break becomes one table again.
+**Reads every page accurately.** Arkive converts Word and PowerPoint files to PDF and renders each page as an image. A vision model receives the image and the page's own text, and returns the headings, paragraphs and tables in reading order. It also writes out values that appear only in charts, maps and diagrams. Arkive checks that the numbers and filenames in the original text survive, and re-reads a page with more effort when they do not. A page with no text layer has nothing to check. When such a page is a single full-page image, Arkive shows it to the model at the image's own resolution. A table that runs over a page break becomes one table again.
 
 **Reads what the file itself holds.** Some content never appears on a printed page, so Arkive also reads it from the file:
 
@@ -22,7 +22,7 @@ An engineer runs `arkive-rag build` on the prepared folder. The build does the w
 
 **Works out the filters and document types.** Arkive reads the folder names, the `AGENTS.md` notes and a short summary of every document. From these it proposes the filters that suit this collection, such as project, client or campaign. It also labels each document with a kind of deliverable, such as proposal, technical memorandum or installation report. Nobody defines these in advance.
 
-**Separates drafts from final versions.** When documents share most of their text or title, Arkive gathers them into a small group. A model then decides which of them are versions of the same deliverable and which one, if any, clearly replaces the others. An addendum, a second project phase or the next issue of a monthly bulletin stays separate. A file's saved date alone never makes it the latest version. Afterwards, every tool that lists or searches documents shows only current versions unless the assistant asks for all of them, and says how many superseded drafts it left out.
+**Separates drafts from final versions.** When documents share most of their text or title, Arkive gathers them into a small group. A small model first sets aside groups that are clearly not versions of one deliverable. For every other group, a larger model decides which of them are versions of the same deliverable and which one, if any, clearly replaces the others. An addendum, a second project phase or the next issue of a monthly bulletin stays separate. A file's saved date alone never makes it the latest version. Afterwards, every tool that lists or searches documents shows only current versions unless the assistant asks for all of them, and says how many superseded drafts it left out.
 
 **Extracts reviewer lessons.** For each review or QA document, Arkive extracts lessons that apply to future work, each with a quote. It keeps a lesson only when it finds the quote in the source and a second model confirms that the quote supports the lesson.
 
@@ -30,7 +30,9 @@ An engineer runs `arkive-rag build` on the prepared folder. The build does the w
 
 **Writes a glossary and a guide.** Arkive collects the collection's own terms and acronyms with cited definitions. When the evidence does not support a definition, Arkive leaves it empty instead of guessing. It also writes a short guide to the whole collection, with citations.
 
-**Saves one portable file.** Everything goes into a single SQLite database file. With a build cache, rebuilding an unchanged folder costs nothing. Adding a file costs only the reading of that file plus a fresh pass over the collection as a whole.
+**Saves one portable file.** Everything goes into a single SQLite database file. With a build cache, rebuilding an unchanged folder costs nothing when the cache already holds every request, which a new Arkive version or a different routing preset can change. Adding a file costs only the reading of that file plus a fresh pass over the collection as a whole.
+
+**Lets you trade model quality for cost.** By default, the larger `gpt-6.1-sol` model reads every file. The `balanced` routing preset reads a PDF with the cheaper `gpt-6.1-terra` when no page of the file has a text layer, and `economy` also uses it to describe Markdown files. A separate option asks OpenAI for its slower, half-price Flex tier on the calls that generate text. [Cost and spending limits](security-privacy-and-cost.md#cost-and-spending-limits) explains both choices.
 
 [Appendix A: Build reference](appendices/build-and-parsing.md) gives the exact steps, limits and caching rules, with a worked example.
 

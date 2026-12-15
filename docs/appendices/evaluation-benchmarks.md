@@ -23,7 +23,7 @@ Three synthetic stress collections tested hard cases for the current version: ve
 
 ### Versions compared
 
-- **Current version:** snapshots in the current format (schema `7.0`), served with eleven tools.
+- **Current version:** snapshots in the current format (schema `7.0`), served with eleven tools. These builds ran before routing presets and the Flex tier existed, and before the later changes to page rendering, collection organising and cost metering. Every generating call used `gpt-6.1-sol` at Standard tier. The results have not been measured again since those changes.
 - **Previous version:** snapshots in the previous format (schema `6.0`), served with ten tools. Its results are the baseline.
 
 Both used the same models: `gpt-6.1-sol`, `gpt-6-luna` and `text-embedding-3-large`.
@@ -104,7 +104,7 @@ Three independent runs of the collection-organising step on `structural-monitori
 | Second run, cached readings | 5/5 | 4/4 | 0 / 0 | `client` (91), `project` (110), `archive_section` (110), `sensing_technology` (119), `issue_status` (124) |
 | Third run, cached readings | 5/5 | 4/4 | 0 / 0 | `client` (91), `job_status` (110), `monitoring_technology` (124), `issue_status` (124), `project` (23) |
 
-No run produced a filter that duplicates the document type, and every run typed the installation reports identically. Coverage of `project` varied. In two runs, the organising step worked in two batches and only the second batch's 6 archive jobs became `project` values (23 of 124 documents). The other run listed all 29 jobs (110 of 124). In one repeat of the question tests, the assistant filtered on a project outside those values, received the error that lists the valid values, and recovered on its next call. The evaluation report flags pairs of filters that cover almost the same documents (a document-set overlap, or Jaccard index, of at least 0.85). Here the flagged pairs ranged from 0.87 to 1.00. These pairs were independent filters that each cover nearly every document, such as `issue_status` and `sensing_technology`.
+No run produced a filter that duplicates the document type, and every run typed the installation reports identically. Coverage of `project` varied. In two runs, the organising step worked in two batches and only the second batch's 6 archive jobs became `project` values (23 of 124 documents). The other run listed all 29 jobs (110 of 124). In one repeat of the question tests, the assistant filtered on a project outside those values, received the error that lists the valid values, and recovered on its next call. The organising step now spreads each top-level folder's documents across its batches instead of filling batches in path order. These runs predate that change, and its effect on `project` coverage has not been measured. The evaluation report flags pairs of filters that cover almost the same documents (a document-set overlap, or Jaccard index, of at least 0.85). Here the flagged pairs ranged from 0.87 to 1.00. These pairs were independent filters that each cover nearly every document, such as `issue_status` and `sensing_technology`.
 
 The synthetic version-trap collection (8 files) produced 1 of 1 exact group with the correct latest version and no false supersessions:
 
