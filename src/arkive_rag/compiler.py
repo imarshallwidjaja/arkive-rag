@@ -140,6 +140,7 @@ WEBP_QUALITY = 85
 # Revision 3 renders a Word file with its tracked changes accepted; revision 4 keeps a row of a
 # nested table from deleting its outer row and every namespace declaration where it stood.
 RENDER_CACHE_REVISION = "arkive-page-render/4"
+PDF_RENDER_CACHE_REVISION = "arkive-page-render/5"
 # Largest `docProps/core.xml` read for a metadata date; a real one is a few kilobytes, and a
 # larger entry is refused before it is parsed.
 MAX_CORE_PROPERTIES_BYTES = 1_000_000
@@ -414,6 +415,21 @@ class SourceFile:
         return self.path.name == CURATOR_NOTE_NAME
 
 
+ReducedPreset = Literal["balanced", "economy"]
+
+
+@dataclass(frozen=True)
+class ReaderRouting:
+    """Only these document readers depart from the primary gateway."""
+
+    preset: ReducedPreset
+    reader: LanguageGateway
+
+    @property
+    def routes(self) -> tuple[str, ...]:
+        return ("textless_pdf", "md") if self.preset == "economy" else ("textless_pdf",)
+
+
 class RenderCache(Protocol):
     """Rendered sources keyed by `render_cache_key`.
 
@@ -534,7 +550,36 @@ def convert_office_to_pdf(data: bytes, suffix: str, name: str) -> bytes:
         return pdf.read_bytes()
 
 
-def _render_page(document: pdfium.PdfDocument, index: int) -> tuple[str, Image.Image]:
+def _raster_scale(page: pdfium.PdfPage) -> float:
+    """A single unambiguous raster covering the visible page sets its own pixel density."""
+    objects = page.get_objects(max_depth=1)
+    image = next(objects, None)
+    if not isinstance(image, pdfium.PdfImage) or next(objects, None) is not None:
+        return PDF_RENDER_SCALE
+    if pdfium_c.FPDFPage_GetAnnotCount(page) != 0:
+        return PDF_RENDER_SCALE
+    # An object bounding box also encloses the empty corners of a skewed or tilted image.
+    matrix = image.get_matrix()
+    if not (matrix.b == matrix.c == 0 or matrix.a == matrix.d == 0):
+        return PDF_RENDER_SCALE
+    clip = pdfium_c.FPDFPageObj_GetClipPath(image)
+    # PDFium returns -1 for an uninitialised (absent) clip on a valid object.
+    if not clip or pdfium_c.FPDFClipPath_CountPaths(clip) > 0:
+        return PDF_RENDER_SCALE
+    left, bottom, right, top = image.get_bounds()
+    x0, y0, x1, y1 = page.get_bbox()
+    if not (left <= x0 and bottom <= y0 and right >= x1 and top >= y1):
+        return PDF_RENDER_SCALE
+    width, height = image.get_px_size()
+    if width <= 0 or height <= 0:
+        raise ValueError(f"invalid raster dimensions {width}x{height}")
+    # Use the full placement, not the crop box. PDFium applies page rotation and cropping.
+    return float(max(width, height) / max(right - left, top - bottom))
+
+
+def _render_page(
+    document: pdfium.PdfDocument, index: int, source_format: SourceFormat | None
+) -> tuple[str, Image.Image]:
     page = document[index]
     try:
         textpage = page.get_textpage()
@@ -542,14 +587,13 @@ def _render_page(document: pdfium.PdfDocument, index: int) -> tuple[str, Image.I
             text = textpage.get_text_bounded()
         finally:
             textpage.close()
-        # A page whose longest side at PDF_RENDER_SCALE would pass MAX_RENDER_SIDE_PX renders
-        # at the scale that fits it, so the oversized bitmap is never allocated. Every other
-        # page renders exactly as before, keeping its transcription cache entries valid.
-        longest_points = max(page.get_size())
-        scale = PDF_RENDER_SCALE
-        if longest_points * scale > MAX_RENDER_SIDE_PX:
-            scale = MAX_RENDER_SIDE_PX / longest_points
-        bitmap = page.render(scale=scale)
+        size = page.get_size()
+        if not all(math.isfinite(side) and side > 0 for side in size):
+            raise ValueError(f"invalid page dimensions {size}")
+        scale = (
+            _raster_scale(page) if source_format == "pdf" and not text.strip() else PDF_RENDER_SCALE
+        )
+        bitmap = page.render(scale=min(scale, MAX_RENDER_SIDE_PX / max(size)))
         try:
             # copy() detaches the pixels from pdfium's buffer before it is freed.
             image = bitmap.to_pil().copy()
@@ -591,8 +635,11 @@ def _open_pdf(pdf_bytes: bytes) -> pdfium.PdfDocument:
         raise ConversionError(f"cannot open PDF: {exc}") from exc
 
 
-def render_pdf(pdf_bytes: bytes) -> list[tuple[str, bytes]]:
-    """Return (native text, WebP bytes) for each page; any pdfium failure is ConversionError."""
+def render_pdf(
+    pdf_bytes: bytes, *, source_format: SourceFormat | None = None
+) -> list[tuple[str, bytes]]:
+    """Render (native text, WebP) pages. Only known original PDFs use raster resolution;
+    converted or unclassified PDF bytes retain the ordinary scale."""
     with _PDFIUM_LOCK:
         document = _open_pdf(pdf_bytes)
     pages: list[tuple[str, bytes]] = []
@@ -605,7 +652,7 @@ def render_pdf(pdf_bytes: bytes) -> list[tuple[str, bytes]]:
         for index in range(page_count):
             with _PDFIUM_LOCK:
                 try:
-                    text, image = _render_page(document, index)
+                    text, image = _render_page(document, index, source_format)
                 except _PDFIUM_FAILURES as exc:
                     raise ConversionError(f"cannot render page {index + 1}: {exc}") from exc
             pages.append((text, encode_page_image(image)))
@@ -662,7 +709,7 @@ def render_cache_key(source_format: SourceFormat, sha256: str) -> str:
     """The render cache key of a source: its format, its bytes' SHA-256 and every setting that
     shapes a rendered page."""
     parts = [
-        RENDER_CACHE_REVISION,
+        PDF_RENDER_CACHE_REVISION if source_format == "pdf" else RENDER_CACHE_REVISION,
         source_format,
         sha256,
         PDF_RENDER_SCALE,
@@ -688,7 +735,7 @@ def render_source(
     embedded = metadata_date(source, data)
     pdf = data if source.format == "pdf" else office_to_pdf(source, data)
     try:
-        pages = render_pdf(pdf)
+        pages = render_pdf(pdf, source_format=source.format)
     except ConversionError as exc:
         raise ConversionError(f"{source.rel_path}: {exc}") from exc
     if not pages:
@@ -2774,9 +2821,14 @@ def locate_batch(
 
 
 def observe_document(
-    gateway: LanguageGateway, rel_path: str, sections: Sequence[ReadSection]
+    gateway: LanguageGateway,
+    rel_path: str,
+    sections: Sequence[ReadSection],
+    *,
+    reader: LanguageGateway | None = None,
 ) -> tuple[ObservationCard, int]:
     """The observation card of a citable document, and the count of discarded observations."""
+    observer = reader if reader is not None else gateway
     batches = observation_batches(sections)
     if not batches:
         raise ConversionError(f"{rel_path}: the document has no text to read")
@@ -2792,7 +2844,7 @@ def observe_document(
 
         return generate_checked(
             f"{rel_path}: observations",
-            lambda feedback: gateway.run(ObserveSections(batch, feedback)),
+            lambda feedback: observer.run(ObserveSections(batch, feedback)),
             check,
         )
 
@@ -3065,6 +3117,7 @@ def read_document(
     gateway: LanguageGateway,
     *,
     render_cache: RenderCache | None = None,
+    routing: ReaderRouting | None = None,
 ) -> DocumentReading:
     """Read one source from `data`, the bytes read from it exactly once.
 
@@ -3075,15 +3128,21 @@ def read_document(
     sha256 = hashlib.sha256(data).hexdigest()
     pages: tuple[RenderedPage, ...] = ()
     text, embedded = "", None
-    if source.format not in PAGED_FORMATS:
+    rendered = None
+    if source.format in PAGED_FORMATS:
+        rendered = render_source(source, data, sha256, render_cache)
+    route: str = source.format
+    if source.format == "pdf" and rendered and not any(t.strip() for t, _ in rendered.pages):
+        route = "textless_pdf"
+    reader = routing.reader if routing and route in routing.routes else gateway
+    if rendered is None:
         text = pageless_markdown(source, data)
         embedded = metadata_date(source, data)
         drafts = assemble_sections([(1, parse_markdown_blocks(text))])
     else:
-        rendered = render_source(source, data, sha256, render_cache)
         embedded = rendered.metadata_date
         pdf = data if source.format == "pdf" else None
-        transcribed = _transcribe_pages(gateway, source, rendered.pages, pdf)
+        transcribed = _transcribe_pages(reader, source, rendered.pages, pdf)
         supplements = page_supplements(source, data, [native for native, _ in rendered.pages])
         drafts = assemble_sections(transcribed, supplements)
         pages = tuple(
@@ -3114,7 +3173,7 @@ def read_document(
     if source.is_curator_note:
         card, discarded = curator_note_card(text), 0
     else:
-        card, discarded = observe_document(gateway, source.rel_path, sections)
+        card, discarded = observe_document(gateway, source.rel_path, sections, reader=reader)
     return DocumentReading(
         sha256=sha256,
         format=source.format,
@@ -3241,6 +3300,7 @@ def compile_corpus(
     title: str,
     max_concurrency: int = 4,
     render_cache: RenderCache | None = None,
+    routing: ReaderRouting | None = None,
 ) -> CompiledCorpus:
     sources = discover_corpus(corpus_dir)
     doc_ids = assign_document_ids(sources)
@@ -3257,7 +3317,9 @@ def compile_corpus(
             try:
                 data = read_source(source)
                 note = _decode_markdown(source, data) if source.is_curator_note else None
-                return note, read_document(source, data, gateway, render_cache=render_cache)
+                return note, read_document(
+                    source, data, gateway, render_cache=render_cache, routing=routing
+                )
             except BaseException:
                 failed.set()
                 raise
@@ -3308,9 +3370,14 @@ def compile_corpus(
     embeddings = gateway.embed_texts([f"{c.breadcrumb}\n{c.content}" for c in chunks])
     settings: dict[str, Any] = {
         **gateway.describe(),
+        "routing": routing.preset if routing else "quality",
+        "reader_model_overrides": (
+            dict.fromkeys(routing.routes, routing.reader.describe()["model"]) if routing else {}
+        ),
         "efforts": _effort_settings(),
         "rendering": {
             "pdf_render_scale": PDF_RENDER_SCALE,
+            "single_raster_pdf": "embedded_resolution",
             "webp_quality": WEBP_QUALITY,
             "max_render_side_px": MAX_RENDER_SIDE_PX,
         },

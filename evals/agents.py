@@ -195,7 +195,7 @@ class RawCorpus:
                 texts[source.rel_path] = [pageless_markdown(source, data)]
                 continue
             pdf = data if source.format == "pdf" else office_to_pdf(source, data)
-            pages = render_pdf(pdf)
+            pages = render_pdf(pdf, source_format=source.format)
             texts[source.rel_path] = [text for text, _ in pages]
             for number, (_, webp) in enumerate(pages, start=1):
                 images[source.rel_path, number] = webp

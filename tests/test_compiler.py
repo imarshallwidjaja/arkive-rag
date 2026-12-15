@@ -32,6 +32,8 @@ from arkive_rag.compiler import (
     ObserveSections,
     PageTranscription,
     Part,
+    ReaderRouting,
+    ReducedPreset,
     SectionDraft,
     SourceFile,
     SplitNumber,
@@ -57,6 +59,7 @@ from arkive_rag.compiler import (
     printed_date_or_none,
     read_document,
     read_source,
+    render_cache_key,
     render_pdf,
     render_source,
     section_pieces,
@@ -92,6 +95,7 @@ from arkive_rag.models import (
     PageExtraction,
     ReadSection,
     RejectedOutputError,
+    RenderedSource,
     StatedAttribute,
     TermDraft,
     TranscriptionFidelityError,
@@ -2243,6 +2247,48 @@ def test_a_subset_corpus_does_not_reuse_the_full_corpus_induction(tmp_path: Path
 # Rendered formats end to end.
 
 
+@pytest.mark.parametrize(
+    ("suffix", "native", "use_terra"),
+    [
+        ("pdf", ["", "   "], True),
+        ("pdf", ["", "Footnote"], False),
+        ("pdf", ["Footnote", ""], False),
+        ("docx", [""], False),
+        ("pptx", [""], False),
+    ],
+)
+def test_reader_uses_the_whole_original_document_including_cached_native_text(
+    suffix: str, native: list[str], use_terra: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data = b"cached source bytes"
+    webp = encode_page_image(Image.new("RGB", (10, 10)))
+    monkeypatch.setattr(compiler, "page_supplements", lambda *args: {})
+    source = source_file(f"test.{suffix}", suffix)
+    transcript = [page(block("paragraph", "Visible words."))] * len(native)
+    with BuildCache(tmp_path / "cache.db") as cache:
+        key = render_cache_key(source.format, hashlib.sha256(data).hexdigest())
+        cache.store_render(key, RenderedSource(tuple((text, webp) for text in native), None))
+        presets: tuple[ReducedPreset, ...] = ("balanced", "economy")
+        for preset in presets:
+            sol = FakeGateway(page_script=transcript)
+            terra = FakeGateway(page_script=transcript)
+            read_document(
+                source, data, sol, render_cache=cache, routing=ReaderRouting(preset, terra)
+            )
+            selected, other = (terra, sol) if use_terra else (sol, terra)
+            assert selected.calls == ["transcribe_page"] * len(native) + ["observe"]
+            assert not other.calls
+
+
+def test_economy_keeps_consolidation_on_sol_and_skips_curator_observation() -> None:
+    sol, terra = FakeGateway(), FakeGateway()
+    routing = ReaderRouting("economy", terra)
+    read_document(source_file("AGENTS.md", "md"), b"# Instructions", sol, routing=routing)
+    read_document(source_file("memo.md", "md"), b"Plain words. " * 2000, sol, routing=routing)
+    assert terra.calls == ["observe", "observe"]
+    assert sol.calls == ["consolidate_card"]
+
+
 def test_pdf_compiles_through_render_transcribe_and_observation(tmp_path: Path) -> None:
     corpus_dir = tmp_path / "corpus" / "p101-harbour-lidar"
     corpus_dir.mkdir(parents=True)
@@ -2451,6 +2497,85 @@ def test_every_acoustic_example_file_carries_a_metadata_date() -> None:
 
 
 # Rendering and the render cache.
+
+
+def raster_pdf(
+    pixels: tuple[int, int] = (120, 60),
+    *,
+    rotation: int = 0,
+    crop: bool = False,
+    widths: tuple[int, ...] = (240,),
+) -> bytes:
+    document = pdfium.PdfDocument.new()
+    sheet = document.new_page(240, 120)
+    sheet.set_rotation(rotation)
+    if crop:
+        sheet.set_cropbox(40, 0, 200, 120)
+    for width in widths:
+        jpeg = io.BytesIO()
+        Image.new("RGB", pixels, "red").save(jpeg, format="JPEG")
+        jpeg.seek(0)
+        image = pdfium.PdfImage.new(document)
+        image.load_jpeg(jpeg, inline=True)
+        image.set_matrix(pdfium.PdfMatrix().scale(width, 120))
+        sheet.insert_obj(image)
+    sheet.gen_content()
+    buffer = io.BytesIO()
+    document.save(buffer)
+    document.close()
+    return buffer.getvalue()
+
+
+@pytest.mark.parametrize(
+    ("options", "size"),
+    [
+        ({}, (120, 60)),
+        ({"pixels": (960, 480), "rotation": 90}, (480, 960)),
+        ({"crop": True}, (80, 60)),
+        ({"pixels": (4098, 2049)}, (4096, 2048)),
+        ({"pixels": (2, 1)}, (2, 1)),
+        ({"widths": (120,)}, (480, 240)),
+        ({"widths": (240, 40)}, (480, 240)),
+    ],
+    ids=["down", "up-rotated", "crop", "cap", "tiny", "partial", "composite"],
+)
+def test_pdf_uses_native_resolution_only_for_a_single_full_page_raster(
+    options: dict[str, Any], size: tuple[int, int]
+) -> None:
+    pdf = raster_pdf(**options)
+    source = source_file("scan.pdf", "pdf")
+    ((_, webp),) = render_source(source, pdf, hashlib.sha256(pdf).hexdigest(), None).pages
+    assert Image.open(io.BytesIO(webp)).size == size
+
+
+def test_invalid_raster_size_names_the_page_and_source(monkeypatch: pytest.MonkeyPatch) -> None:
+    pdf = raster_pdf()
+    monkeypatch.setattr(pdfium.PdfImage, "get_px_size", lambda self: (0, 60))
+    with pytest.raises(ConversionError, match=r"scan\.pdf: cannot render page 1"):
+        render_source(source_file("scan.pdf", "pdf"), pdf, hashlib.sha256(pdf).hexdigest(), None)
+
+
+def test_converted_office_raster_keeps_the_ordinary_scale(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data = write_docx(tmp_path / "memo.docx", ["Memo"]).read_bytes()
+    monkeypatch.setattr(compiler, "convert_office_to_pdf", lambda *args: raster_pdf())
+    source = source_file("memo.docx", "docx")
+    ((_, webp),) = render_source(source, data, hashlib.sha256(data).hexdigest(), None).pages
+    assert Image.open(io.BytesIO(webp)).size == (480, 240)
+
+
+def test_only_original_pdfs_discard_the_old_fixed_scale_render_cache(tmp_path: Path) -> None:
+    pdf = raster_pdf()
+    digest = hashlib.sha256(pdf).hexdigest()
+    with BuildCache(tmp_path / "cache.db") as cache:
+        previous = RenderedSource((("", encode_page_image(Image.new("RGB", (480, 240)))),), None)
+        for fmt in ("pdf", "docx", "pptx"):
+            parts = ["arkive-page-render/4", fmt, digest, 2.0, 85, 4096]
+            cache.store_render(hashlib.sha256(json.dumps(parts).encode()).hexdigest(), previous)
+            rendered = render_source(source_file(f"scan.{fmt}", fmt), pdf, digest, cache)
+            size = Image.open(io.BytesIO(rendered.pages[0][1])).size
+            assert size == ((120, 60) if fmt == "pdf" else (480, 240))
 
 
 def test_a_render_cache_hit_runs_neither_libreoffice_nor_pdfium(

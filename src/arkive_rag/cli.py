@@ -13,12 +13,14 @@ from typing import Annotated, Literal
 
 import typer
 
-from arkive_rag.compiler import compile_corpus
+from arkive_rag.compiler import ReaderRouting, ReducedPreset, compile_corpus
 from arkive_rag.llm import (
     QUERY_DEADLINE_SECONDS,
     QUERY_REQUEST_TIMEOUT_SECONDS,
+    TERRA_MODEL,
     BuildCache,
     OpenAIGateway,
+    ServiceTier,
     UsageMeter,
     load_dotenv_if_present,
 )
@@ -94,6 +96,21 @@ def build(
     title: Annotated[str | None, typer.Option(help="Human title; default is the topic.")] = None,
     cache: Annotated[Path | None, typer.Option(help="SQLite cache of provider responses.")] = None,
     max_concurrency: Annotated[int, typer.Option(min=1)] = 4,
+    routing: Annotated[
+        Literal["quality", ReducedPreset],
+        typer.Option(
+            envvar="ARKIVE_ROUTING",
+            help="Use Sol throughout, Terra for textless PDFs (balanced), or Terra also for"
+            " Markdown (economy). Consolidation and induction always use Sol.",
+        ),
+    ] = "quality",
+    service_tier: Annotated[
+        ServiceTier,
+        typer.Option(
+            envvar="ARKIVE_SERVICE_TIER",
+            help="Processing tier for generation. Flex waits longer and never retries as standard.",
+        ),
+    ] = "standard",
     max_cost: Annotated[
         float | None,
         typer.Option(
@@ -111,7 +128,13 @@ def build(
         check_build_paths(corpus_dir, output, *([cache] if cache else []))
         build_cache = BuildCache(cache) if cache else None
         try:
-            gateway = OpenAIGateway(cache=build_cache, meter=meter)
+            gateway = OpenAIGateway(cache=build_cache, meter=meter, service_tier=service_tier)
+            readers = None
+            if routing != "quality":
+                reader = OpenAIGateway(
+                    model=TERRA_MODEL, cache=build_cache, meter=meter, service_tier=service_tier
+                )
+                readers = ReaderRouting(routing, reader)
             corpus = compile_corpus(
                 corpus_dir,
                 gateway,
@@ -119,12 +142,18 @@ def build(
                 title=title or slug,
                 max_concurrency=max_concurrency,
                 render_cache=build_cache,
+                routing=readers,
             )
         finally:
             if build_cache:
                 build_cache.close()
             # Printed on failure too: a stopped build has still spent what it spent.
             typer.echo(meter.summary_line())
+            for row in meter.rows():
+                cost = "unpriced" if row.estimated_usd is None else f"${row.estimated_usd:.6f}"
+                typer.echo(
+                    f"  {row.operation} {row.model} {row.service_tier}: calls={row.calls} {cost}"
+                )
         write_snapshot(corpus, output)
     chunk_count = len(corpus.all_chunks())
     typer.echo(f"build report: {corpus.build_report.model_dump_json()}")

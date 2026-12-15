@@ -27,10 +27,12 @@ from arkive_rag.llm import (
     DECISION_MODEL,
     DEFAULT_MODEL,
     MAX_JUDGE_REQUEST_CHARS,
+    TERRA_MODEL,
     BudgetExceededError,
     BuildCache,
     Effort,
     OpenAIGateway,
+    ServiceTier,
     Tool,
     ToolImage,
     ToolReply,
@@ -139,14 +141,6 @@ def connect_error() -> httpx2.ConnectError:
     return httpx2.ConnectError("connection refused", request=REQUEST)
 
 
-# 100k input tokens at $2.00/1M plus 10k output at $10.00/1M: $0.30.
-SPEND_030: dict[str, int] = {
-    "input_tokens": 100_000,
-    "cached_input_tokens": 0,
-    "output_tokens": 10_000,
-}
-
-
 def test_missing_api_key_fails_at_construction(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     with pytest.raises(ProviderError, match="OPENAI_API_KEY"):
@@ -184,6 +178,104 @@ def test_structured_request_sends_model_effort_instructions_text_and_image() -> 
     assert text == {"type": "input_text", "text": "330.9"}
     assert image["image_url"].startswith("data:image/webp;base64,")
     assert body["text"]["format"]["name"] == "ProbeOutput"
+    assert "service_tier" not in body
+
+
+@pytest.mark.parametrize(
+    ("model", "tier", "wire_tier", "cost"),
+    [
+        (DEFAULT_MODEL, "standard", "default", 0.30),
+        (DEFAULT_MODEL, "flex", "flex", 0.15),
+        (TERRA_MODEL, "standard", "default", 0.15),
+        (TERRA_MODEL, "flex", "flex", 0.075),
+    ],
+)
+def test_build_tiers_price_only_generation_and_keep_retries_on_the_selected_route(
+    model: str, tier: ServiceTier, wire_tier: str, cost: float
+) -> None:
+    api = probe_api()
+    # 60k ordinary, 20k cached, 10k short and 10k long at Sol = $0.197, plus $0.103 output.
+    tokens = usage(100_000, 10_300, cached=20_000)
+    tokens["input_tokens_details"].update(
+        cache_write_tokens=20_000,
+        cache_write_tokens_details={"ttl_30m_tokens": 10_000, "ttl_12h_tokens": 10_000},
+    )
+    served = {"service_tier": wire_tier, "model": model}
+    api.script(
+        "/responses",
+        httpx2.Response(429, json={"error": {"message": "Resource unavailable"}}),
+        response_body([], "incomplete", "max_output_tokens", tokens) | served,
+        structured_body(META, tokens=tokens) | served,
+    )
+    gateway = api.gateway(model=model, service_tier=tier)
+    assert gateway.run(Probe()) == META
+    assert [(b["model"], b["service_tier"]) for b in api.requests("/responses")] == [
+        (model, wire_tier)
+    ] * 3
+    assert [e.read_timeout for e in api.exchanges] == [900.0 if tier == "flex" else 180.0] * 3
+    (row,) = gateway.meter.rows()
+    assert (row.service_tier, row.calls) == (tier, 2)
+    assert row.estimated_usd == pytest.approx(2 * cost)
+    gateway.judge("check", "sample", ["question"])
+    gateway.embed_texts(["sample"])
+    assert [e.body["model"] for e in api.exchanges[3:]] == [
+        DECISION_MODEL,
+        "text-embedding-3-large",
+    ]
+    assert all("service_tier" not in e.body and e.read_timeout == 180 for e in api.exchanges[3:])
+    assert all(r.service_tier == "standard" for r in gateway.meter.rows() if r.model != model)
+
+
+def test_flex_refuses_unconfirmed_or_unpriced_tiers_and_meters_actual_standard(
+    tmp_path: Path,
+) -> None:
+    api = probe_api()
+    body = structured_body(META, tokens=usage(100_000, 10_000))
+    tokens = usage(80, 11, cached=10)
+    tokens["input_tokens_details"]["cache_write_tokens"] = 30
+    unknown = structured_body(META, tokens=tokens)
+    api.script(
+        "/responses",
+        body | {"service_tier": "default"},
+        unknown,
+        unknown | {"service_tier": "auto"},
+    )
+    with BuildCache(tmp_path / "cache.db") as cache:
+        gateway = api.gateway(cache=cache, service_tier="flex")
+        with pytest.raises(ProviderError, match="requested flex, served at standard"):
+            gateway.run(Probe())
+        (row,) = gateway.meter.rows()
+        assert (row.service_tier, row.estimated_usd) == ("standard", 0.30)
+        for _ in range(2):
+            with pytest.raises(ProviderError, match="unpriced service tier"):
+                gateway.run(Probe())
+    assert api.request_count == 3
+    summary = gateway.meter.summary()
+    assert (summary["calls"], summary["input_tokens"], summary["output_tokens"]) == (
+        3,
+        100_160,
+        10_022,
+    )
+    assert summary["estimated_cost_usd"] == 0.30
+    assert summary["unpriced_tier_calls"] == 2
+    assert "incomplete pricing" in gateway.meter.summary_line()
+    assert [(r.service_tier, r.calls, r.estimated_usd) for r in gateway.meter.rows()] == [
+        ("standard", 1, 0.30),
+        ("unknown", 2, None),
+    ]
+    unpriced = summary["rows"][1]
+    assert (unpriced["cached_input_tokens"], unpriced["cache_write_30m_tokens"]) == (20, 60)
+    with pytest.raises(ProviderError, match="no flex generation price"):
+        api.gateway(model=DECISION_MODEL, service_tier="flex")
+
+
+def test_flex_unavailability_never_falls_back_to_standard() -> None:
+    api = probe_api()
+    busy = httpx2.Response(429, json={"error": {"message": "Resource unavailable"}})
+    api.script("/responses", *([busy] * 5))
+    with pytest.raises(ProviderError, match="after 5 attempts"):
+        api.gateway(service_tier="flex").run(Probe())
+    assert [b["service_tier"] for b in api.requests("/responses")] == ["flex"] * 5
 
 
 def test_transient_errors_retry_within_five_attempts() -> None:
@@ -342,7 +434,13 @@ def test_spend_limit_is_checked_before_every_retry(monkeypatch: pytest.MonkeyPat
 
     def spend_elsewhere(request: httpx2.Request) -> httpx2.Response:
         # Another build thread's usage reaches the limit while this attempt is in flight.
-        meter.record("other", DEFAULT_MODEL, **SPEND_030)
+        meter.record(
+            "other",
+            DEFAULT_MODEL,
+            input_tokens=100_000,
+            cached_input_tokens=0,
+            output_tokens=10_000,
+        )
         return handle(request)
 
     monkeypatch.setattr(api, "_handle", spend_elsewhere)
@@ -810,6 +908,71 @@ def test_usage_with_more_cached_than_input_tokens_is_rejected_before_it_is_meter
     with pytest.raises(ProviderError, match="20 cached of 10 input tokens"):
         gateway.run(Probe())
     assert gateway.meter.rows() == []
+
+
+def test_write_tokens_replace_ordinary_input_and_can_stop_a_truncation_retry() -> None:
+    api = probe_api()
+    tokens = usage(100_000, 1000, cached=10_000)
+    tokens["input_tokens_details"].update(
+        cache_write_tokens=60_000,
+        cache_write_tokens_details={"ttl_30m_tokens": 40_000, "ttl_12h_tokens": 20_000},
+    )
+    api.script("/responses", response_body([], "incomplete", "max_output_tokens", tokens))
+    gateway = api.gateway(meter=UsageMeter(max_cost_usd=0.27))
+    # Sol: $0.060 ordinary + $0.001 cached + $0.100 short + $0.100 long + $0.010 output.
+    with pytest.raises(BudgetExceededError, match=r"reached the \$0\.27 limit"):
+        gateway.run(Probe())
+    assert gateway.meter.estimated_cost_usd == pytest.approx(0.271)
+    assert api.request_count == 1
+
+
+def test_decisions_price_default_cache_writes_but_not_output() -> None:
+    api = probe_api()
+    answer = decision_body([0.75], input_tokens=1000)
+    answer["usage"]["input_tokens_details"]["cache_write_tokens"] = 800
+    api.script("/decisions", answer)
+    gateway = api.gateway()
+    assert gateway.judge("check", "sample", ["question"]) == [0.75]
+    assert gateway.meter.estimated_cost_usd == pytest.approx(0.00012)
+
+
+@pytest.mark.parametrize(
+    "details",
+    [
+        {"cache_write_tokens": True},
+        {"cache_write_tokens": -1},
+        {"cache_write_tokens": 11},
+        {"cache_write_tokens": 6, "cached_tokens": 5},
+        {
+            "cache_write_tokens": 7,
+            "cache_write_tokens_details": {"ttl_30m_tokens": 5, "ttl_12h_tokens": 1},
+        },
+        {
+            "cache_write_tokens": 2,
+            "cache_write_tokens_details": {"ttl_30m_tokens": 3, "ttl_12h_tokens": -1},
+        },
+        {"cache_write_tokens_details": {"ttl_30m_tokens": 3, "ttl_12h_tokens": 0}},
+        {"cache_write_tokens": 4, "cache_write_tokens_details": {"ttl_30m_tokens": 4}},
+    ],
+)
+def test_invalid_write_counts_never_lower_the_estimate(details: dict[str, Any]) -> None:
+    api = probe_api()
+    tokens = usage(10, 1)
+    tokens["input_tokens_details"].update(details)
+    api.script("/responses", structured_body(META, tokens=tokens))
+    gateway = api.gateway(meter=UsageMeter(max_cost_usd=0.30))
+    with pytest.raises(ProviderError, match="malformed usage"):
+        gateway.run(Probe())
+    assert gateway.meter.rows() == []
+
+
+def test_disagreeing_usage_totals_cannot_hide_missing_input() -> None:
+    api = probe_api()
+    api.script("/responses", structured_body(META, tokens=usage(100, 1) | {"total_tokens": 201}))
+    gateway = api.gateway()
+    with pytest.raises(ProviderError, match=r"malformed usage.*unmetered"):
+        gateway.run(Probe())
+    assert not gateway.meter.rows()
 
 
 # Build cache.

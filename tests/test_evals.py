@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import inspect
+import io
 import json
 import os
 import shutil
@@ -21,6 +22,7 @@ import pytest
 from mcp import Client
 from numpy.typing import NDArray
 from openpyxl import Workbook
+from PIL import Image
 from pydantic import BaseModel, ValidationError
 from typer.testing import CliRunner
 
@@ -1651,6 +1653,26 @@ def test_raw_text_of_a_workbook_and_a_page_is_the_same_from_files_or_a_snapshot(
 
     assert stored == extracted
     assert extracted["log.xlsx"][0].count("| Reading | Notes |") == 1
+
+
+def test_raw_scan_webp_matches_the_page_stored_by_the_build(tmp_path: Path) -> None:
+    corpus = tmp_path / "corpus"
+    corpus.mkdir()
+    path = corpus / "scan.pdf"
+    Image.new("RGB", (120, 60), "red").save(path, resolution=72)
+    gateway = FakeGateway(page_script=[compiler.parse_markdown_blocks("Survey notes.")])
+    output = tmp_path / "t.arkive.db"
+    write_snapshot(compile_corpus(corpus, gateway, topic="t", title="T"), output)
+    data = path.read_bytes()
+    args = {"rel_path": path.name, "page_number": 1}
+    extracted = RawCorpus.extract(corpus).view_raw_page_image(args)
+    with TopicSnapshot.open(output) as snapshot:
+        stored = RawCorpus.from_snapshot(
+            {path.name: data}, snapshot, digests={path.name: hashlib.sha256(data).hexdigest()}
+        ).view_raw_page_image(args)
+    assert isinstance(stored, ToolReply)
+    assert Image.open(io.BytesIO(stored.images[0].data)).size == (120, 60)
+    assert extracted == stored
 
 
 def test_raw_corpus_tools_read_text_layers_and_page_images(tmp_path: Path) -> None:

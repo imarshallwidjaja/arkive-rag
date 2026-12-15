@@ -895,6 +895,9 @@ def test_cli_build_rejects_outputs_in_the_corpus_before_any_work(
 def test_cli_build_that_reaches_the_spend_limit_exits_with_its_usage_and_no_snapshot(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("ARKIVE_ROUTING", raising=False)
+    monkeypatch.delenv("ARKIVE_SERVICE_TIER", raising=False)
     corpus = tmp_path / "corpus"
     (corpus / "p1").mkdir(parents=True)
     (corpus / "p1" / "memo.md").write_text("# Memo\n\nSeagrass at 59,494 ha.")
@@ -908,7 +911,10 @@ def test_cli_build_that_reaches_the_spend_limit_exits_with_its_usage_and_no_snap
         attributes=[],
         terms=[],
     )
-    api.script("/responses", structured_body(card, tokens=usage(100_000, 10_000)))
+    api.script(
+        "/responses",
+        structured_body(card, tokens=usage(100_000, 10_000)) | {"service_tier": "default"},
+    )
     monkeypatch.setattr(cli, "OpenAIGateway", api.gateway)
     output = tmp_path / "t.arkive.db"
 
@@ -917,8 +923,85 @@ def test_cli_build_that_reaches_the_spend_limit_exits_with_its_usage_and_no_snap
     assert result.exit_code == 1, result.output
     assert "reached the $0.3 limit" in result.stderr
     assert "usage: 1 provider calls" in result.stdout and "estimated $0.3000" in result.stdout
+    assert "observe gpt-6.1-sol standard: calls=1 $0.300000" in result.stdout
     assert api.request_count == 1
     assert sorted(p.name for p in tmp_path.iterdir()) == ["corpus"]
+
+
+def test_cli_build_routing_precedence_metadata_and_cache_reuse(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(os, "environ", os.environ.copy())
+    for key in ("ARKIVE_ROUTING", "ARKIVE_SERVICE_TIER"):
+        os.environ.pop(key, None)
+    corpus = tmp_path / "corpus"
+    corpus.mkdir()
+    (corpus / "memo.md").write_text("# Memo\n\nSite inspection.")
+    api = ScriptedOpenAI()
+    default = api._default
+
+    def serve(path: str, body: dict[str, Any]) -> dict[str, Any]:
+        result = default(path, body)
+        if path == "/responses":
+            result.update(service_tier=body.get("service_tier"), model=body["model"])
+        return result
+
+    monkeypatch.setattr(api, "_default", serve)
+    monkeypatch.setattr(cli, "OpenAIGateway", api.gateway)
+
+    def build(name: str, *options: str) -> dict[str, Any]:
+        output = tmp_path / f"{name}.db"
+        args = ["arkive-rag", "build", str(corpus), "-o", str(output), "--cache", "cache.db"]
+        monkeypatch.setattr(sys, "argv", [*args, *options])
+        with pytest.raises(SystemExit) as result:
+            cli.main()
+        assert result.value.code == 0
+        with TopicSnapshot.open(output) as snap:
+            return snap.build_settings
+
+    quality = build("defaults")
+    assert (quality["routing"], quality["service_tier"]) == ("quality", "standard")
+    assert quality["reader_model_overrides"] == {}
+    assert quality["rendering"]["single_raster_pdf"] == "embedded_resolution"
+    assert {b["model"] for b in api.requests("/responses")} == {"gpt-6.1-sol"}
+    assert {b["service_tier"] for b in api.requests("/responses")} == {"default"}
+    initial_calls = api.request_count
+
+    (tmp_path / ".env").write_text("ARKIVE_ROUTING=economy\nARKIVE_SERVICE_TIER=flex\n")
+    economy = build("from-file")
+    assert (economy["routing"], economy["service_tier"]) == ("economy", "flex")
+    assert economy["reader_model_overrides"] == {
+        "textless_pdf": "gpt-6.1-terra",
+        "md": "gpt-6.1-terra",
+    }
+    # Same observation result, so all subsequent Sol calls and the embeddings are cache hits.
+    (new,) = api.exchanges[initial_calls:]
+    assert (new.body["text"]["format"]["name"], new.body["model"], new.body["service_tier"]) == (
+        "ObservationDraft",
+        "gpt-6.1-terra",
+        "flex",
+    )
+    os.environ.update(ARKIVE_ROUTING="balanced", ARKIVE_SERVICE_TIER="standard")
+    balanced = build("from-env")
+    assert (balanced["routing"], balanced["service_tier"]) == ("balanced", "standard")
+    assert balanced["reader_model_overrides"] == {"textless_pdf": "gpt-6.1-terra"}
+    explicit = build("explicit", "--routing", "quality", "--service-tier", "flex")
+    assert (explicit["routing"], explicit["service_tier"]) == ("quality", "flex")
+    assert api.request_count == initial_calls + 1
+
+
+@pytest.mark.parametrize("key", ["ARKIVE_ROUTING", "ARKIVE_SERVICE_TIER"])
+def test_cli_rejects_bad_build_settings_before_creating_a_cache(
+    key: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.setenv(key, "unknown")
+    (tmp_path / "corpus").mkdir()
+    result = CliRunner().invoke(app, ["build", "corpus", "-o", "out.db", "--cache", "cache.db"])
+    assert result.exit_code == 2 and "unknown" in result.output
+    assert not (tmp_path / "cache.db").exists()
 
 
 def test_cli_builds_differently_organised_corpora_into_different_knowledge(

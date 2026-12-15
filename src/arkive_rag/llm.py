@@ -57,10 +57,13 @@ from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 from arkive_rag.models import InvalidFilterError, NotFoundError, ProviderError, RenderedSource
 
 Effort = Literal["low", "medium", "high"]
+ServiceTier = Literal["standard", "flex"]
+MeteredTier = Literal[ServiceTier, "unknown"]
 # Tool exceptions that mean the model sent invalid input; they go back to it as text.
 TOOL_INPUT_ERRORS = (NotFoundError, InvalidFilterError, ValueError, KeyError)
 
 DEFAULT_MODEL = "gpt-6.1-sol"
+TERRA_MODEL = "gpt-6.1-terra"
 DECISION_MODEL = "gpt-6-luna"
 DEFAULT_EMBEDDING_MODEL = "text-embedding-3-large"
 DEFAULT_EMBEDDING_DIMENSIONS = 1536
@@ -76,6 +79,8 @@ MAX_JUDGE_REQUEST_CHARS = 90_000
 RETRY_DELAYS_SECONDS = (2.0, 5.0, 12.0, 25.0)
 BUILD_REQUEST_TIMEOUT_SECONDS = 180.0
 BUILD_DEADLINE_SECONDS = 600.0
+FLEX_REQUEST_TIMEOUT_SECONDS = 900.0
+FLEX_DEADLINE_SECONDS = 1800.0
 QUERY_REQUEST_TIMEOUT_SECONDS = 30.0
 QUERY_DEADLINE_SECONDS = 60.0
 INITIAL_MAX_OUTPUT_TOKENS = 16384
@@ -103,6 +108,7 @@ class ModelPrice:
 # crosses that threshold. gpt-6-luna is priced as served by the Decisions API (no output charge).
 PRICES: Mapping[str, ModelPrice] = {
     DEFAULT_MODEL: ModelPrice(input=2.00, cached_input=0.10, output=10.00),
+    TERRA_MODEL: ModelPrice(input=1.00, cached_input=0.05, output=5.00),
     DECISION_MODEL: ModelPrice(input=0.10, cached_input=0.01, output=0.0),
     DEFAULT_EMBEDDING_MODEL: ModelPrice(input=0.13, cached_input=0.13, output=0.0),
 }
@@ -440,16 +446,37 @@ class BuildCache:
 class UsageRow:
     operation: str
     model: str
-    calls: int
-    input_tokens: int
-    cached_input_tokens: int
-    output_tokens: int
-    # None when the model has no entry in `PRICES`.
-    estimated_usd: float | None
+    service_tier: MeteredTier
+    calls: int = 0
+    input_tokens: int = 0
+    cached_input_tokens: int = 0
+    output_tokens: int = 0
+    cache_write_30m_tokens: int = 0
+    cache_write_12h_tokens: int = 0
+
+    @property
+    def estimated_usd(self) -> float | None:
+        price = PRICES.get(self.model)
+        if price is None or self.service_tier == "unknown":
+            return None
+        # Reads and writes are disjoint parts of input, not additional tokens.
+        ordinary = (
+            self.input_tokens
+            - self.cached_input_tokens
+            - self.cache_write_30m_tokens
+            - self.cache_write_12h_tokens
+        )
+        cost = (
+            (ordinary + 1.25 * self.cache_write_30m_tokens + 2.5 * self.cache_write_12h_tokens)
+            * price.input
+            + self.cached_input_tokens * price.cached_input
+            + self.output_tokens * price.output
+        )
+        return cost * (0.5 if self.service_tier == "flex" else 1.0) / 1_000_000
 
 
 class UsageMeter:
-    """Thread-safe token counts per (operation, model) and their estimated cost.
+    """Thread-safe token counts per (operation, model, service tier) and their estimated cost.
 
     With `max_cost_usd`, `check_budget` raises `BudgetExceededError` once the estimate has
     reached the limit, so the provider call that would follow is never made.
@@ -460,7 +487,7 @@ class UsageMeter:
             raise ValueError(f"spend limit must be positive, got {max_cost_usd}")
         self.max_cost_usd = max_cost_usd
         self._lock = threading.Lock()
-        self._counts: dict[tuple[str, str], list[int]] = {}
+        self._rows: dict[tuple[str, str, MeteredTier], UsageRow] = {}
 
     def require_priced(self, models: Sequence[str]) -> None:
         """A spend limit is only enforceable when every model it covers has a price."""
@@ -479,33 +506,30 @@ class UsageMeter:
         input_tokens: int,
         cached_input_tokens: int,
         output_tokens: int,
+        cache_write_30m_tokens: int = 0,
+        cache_write_12h_tokens: int = 0,
+        service_tier: MeteredTier = "standard",
     ) -> None:
+        key = (operation, model, service_tier)
         with self._lock:
-            counts = self._counts.setdefault((operation, model), [0, 0, 0, 0])
-            counts[0] += 1
-            counts[1] += input_tokens
-            counts[2] += cached_input_tokens
-            counts[3] += output_tokens
+            row = self._rows.get(key) or UsageRow(operation, model, service_tier)
+            self._rows[key] = replace(
+                row,
+                calls=row.calls + 1,
+                input_tokens=row.input_tokens + input_tokens,
+                cached_input_tokens=row.cached_input_tokens + cached_input_tokens,
+                output_tokens=row.output_tokens + output_tokens,
+                cache_write_30m_tokens=row.cache_write_30m_tokens + cache_write_30m_tokens,
+                cache_write_12h_tokens=row.cache_write_12h_tokens + cache_write_12h_tokens,
+            )
 
     def rows(self) -> list[UsageRow]:
         with self._lock:
-            snapshot = sorted((key, list(counts)) for key, counts in self._counts.items())
-        rows: list[UsageRow] = []
-        for (operation, model), (calls, tokens_in, cached, tokens_out) in snapshot:
-            price = PRICES.get(model)
-            cost = None
-            if price is not None:
-                cost = (
-                    (tokens_in - cached) * price.input
-                    + cached * price.cached_input
-                    + tokens_out * price.output
-                ) / 1_000_000
-            rows.append(UsageRow(operation, model, calls, tokens_in, cached, tokens_out, cost))
-        return rows
+            return [self._rows[key] for key in sorted(self._rows)]
 
     @property
     def estimated_cost_usd(self) -> float:
-        """The estimate over priced models; `rows` marks any unpriced one."""
+        """The estimate over priced calls; `rows` marks any unpriced ones."""
         return sum(row.estimated_usd or 0.0 for row in self.rows())
 
     def check_budget(self) -> None:
@@ -526,9 +550,10 @@ class UsageMeter:
             "cached_input_tokens": sum(r.cached_input_tokens for r in rows),
             "output_tokens": sum(r.output_tokens for r in rows),
             "estimated_cost_usd": round(sum(r.estimated_usd or 0.0 for r in rows), 6),
-            "unpriced_models": sorted({r.model for r in rows if r.estimated_usd is None}),
+            "unpriced_models": sorted({r.model for r in rows if r.model not in PRICES}),
+            "unpriced_tier_calls": sum(r.calls for r in rows if r.service_tier == "unknown"),
             "max_cost_usd": self.max_cost_usd,
-            "rows": [vars(r) for r in rows],
+            "rows": [vars(r) | {"estimated_usd": r.estimated_usd} for r in rows],
         }
 
     def summary_line(self) -> str:
@@ -540,6 +565,9 @@ class UsageMeter:
         )
         if s["unpriced_models"]:
             line += f" (excluding unpriced {', '.join(s['unpriced_models'])})"
+        if missing := s["unpriced_tier_calls"]:
+            noun = "call" if missing == 1 else "calls"
+            line += f" (incomplete pricing: {missing} {noun} with unknown tier excluded)"
         return line
 
 
@@ -838,6 +866,7 @@ class OpenAIGateway:
         api_key: str | None = None,
         *,
         model: str = DEFAULT_MODEL,
+        service_tier: ServiceTier | None = None,
         decision_model: str = DECISION_MODEL,
         embedding_model: str = DEFAULT_EMBEDDING_MODEL,
         embedding_dimensions: int = DEFAULT_EMBEDDING_DIMENSIONS,
@@ -852,6 +881,8 @@ class OpenAIGateway:
     ) -> None:
         self.meter = meter or UsageMeter()
         self.meter.require_priced([model, decision_model, embedding_model])
+        if service_tier is not None and model not in (DEFAULT_MODEL, TERRA_MODEL):
+            raise ProviderError(f"no {service_tier} generation price for {model}")
         key = api_key or os.environ.get("OPENAI_API_KEY")
         if (client is None or async_client_factory is None) and not key:
             raise ProviderError("OPENAI_API_KEY is not set; pass it or add it to .env")
@@ -871,6 +902,7 @@ class OpenAIGateway:
         self._tracing: TracingConfig | None = TracingConfig(api_key=key) if trace and key else None
         self._trace = trace
         self._model = model
+        self._service_tier = service_tier
         self._decision_model = decision_model
         self._embedding_model = embedding_model
         self._embedding_dimensions = embedding_dimensions
@@ -890,6 +922,7 @@ class OpenAIGateway:
     def describe(self) -> dict[str, str]:
         return {
             "model": self._model,
+            **({"service_tier": self._service_tier} if self._service_tier else {}),
             "decision_model": self._decision_model,
             "embedding_model": self._embedding_model,
             "embedding_dimensions": str(self._embedding_dimensions),
@@ -915,6 +948,8 @@ class OpenAIGateway:
         if cached is not None:
             return cached
         label = f"{operation} on {self._model}"
+        # Evaluation gateways leave the project's service tier alone.
+        tier = self._service_tier
         max_tokens = INITIAL_MAX_OUTPUT_TOKENS
         for _ in range(2):
             # The raw response lets the status be read before the SDK parses the output:
@@ -923,12 +958,14 @@ class OpenAIGateway:
                 partial(
                     self._client.responses.with_raw_response.parse,
                     model=self._model,
+                    service_tier=("default" if tier == "standard" else tier or openai.omit),
                     instructions=instructions,
                     input=cast("ResponseInputParam", [{"role": "user", "content": content}]),
                     text_format=schema,
                     reasoning={"effort": effort},
                     max_output_tokens=max_tokens,
-                )
+                ),
+                flex=tier == "flex",
             )
             try:
                 body = json.loads(raw.text)
@@ -936,7 +973,20 @@ class OpenAIGateway:
                 raise ProviderError(f"{label} returned a non-JSON body") from exc
             if not isinstance(body, dict):
                 raise ProviderError(f"{label} returned a non-object body")
-            self._record_usage(operation, self._model, label, body.get("usage"))
+            charged: MeteredTier = "standard"
+            actual = body.get("service_tier")
+            if tier is not None:
+                if actual == "flex":
+                    charged = "flex"
+                elif actual != "default":
+                    charged = "unknown"
+            self._record_usage(operation, self._model, label, body.get("usage"), charged)
+            if charged == "unknown":
+                raise ProviderError(
+                    f"{label} requested {tier}, returned unpriced service tier {actual!r}"
+                )
+            if tier is not None and charged != tier:
+                raise ProviderError(f"{label} requested {tier}, served at {charged}")
             reason = (body.get("incomplete_details") or {}).get("reason")
             if body.get("status") == "incomplete" and reason == "max_output_tokens":
                 max_tokens *= 2
@@ -1260,37 +1310,62 @@ class OpenAIGateway:
         )
 
     def _record_usage(
-        self, operation: str, model: str, label: str, usage: object
+        self, operation: str, model: str, label: str, usage: object, tier: MeteredTier = "standard"
     ) -> tuple[int, int]:
         """Meter one Responses or Decisions usage object; returns input and output tokens."""
         fields = _usage_fields(label, usage)
-        # Usage without cached-token details counts no cached input, so the estimate errs high.
-        details = _usage_fields(label, fields.get("input_tokens_details") or {})
-        cached = 0
-        if details.get("cached_tokens") is not None:
-            cached = _token_count(label, details, "cached_tokens")
         input_tokens = _token_count(label, fields, "input_tokens")
         output_tokens = _token_count(label, fields, "output_tokens")
+        if (
+            "total_tokens" in fields
+            and _token_count(label, fields, "total_tokens") != input_tokens + output_tokens
+        ):
+            raise ProviderError(
+                f"{label} returned malformed usage: inconsistent total tokens; call unmetered"
+            )
+        details = _usage_fields(label, fields.get("input_tokens_details", {}))
+        cached = _token_count(label, details, "cached_tokens") if "cached_tokens" in details else 0
+        writes = (
+            _token_count(label, details, "cache_write_tokens")
+            if "cache_write_tokens" in details
+            else 0
+        )
         if cached > input_tokens:
             # Metered as is, it would make a negative cost and lower the spend estimate.
             raise ProviderError(
                 f"{label} returned malformed usage: {cached} cached of {input_tokens} input tokens"
             )
+        if cached + writes > input_tokens:
+            raise ProviderError(
+                f"{label} returned malformed usage: cache reads and writes exceed input"
+            )
+        # Decisions reports only the total. The gateway never requests extended retention.
+        short, long = writes, 0
+        breakdown = details.get("cache_write_tokens_details")
+        if breakdown is not None:
+            counts = _usage_fields(label, breakdown)
+            short = _token_count(label, counts, "ttl_30m_tokens")
+            long = _token_count(label, counts, "ttl_12h_tokens")
+            if short + long != writes:
+                raise ProviderError(f"{label} returned malformed usage: inconsistent cache writes")
         self.meter.record(
             operation,
             model,
             input_tokens=input_tokens,
             cached_input_tokens=cached,
             output_tokens=output_tokens,
+            cache_write_30m_tokens=short,
+            cache_write_12h_tokens=long,
+            service_tier=tier,
         )
         return input_tokens, output_tokens
 
-    def _with_retry[R](self, call: Callable[..., R]) -> R:
+    def _with_retry[R](self, call: Callable[..., R], *, flex: bool = False) -> R:
         return retry_transient(
             call,
             check_budget=self.meter.check_budget,
-            request_timeout=self._request_timeout,
-            operation_deadline=self._operation_deadline,
+            request_timeout=FLEX_REQUEST_TIMEOUT_SECONDS if flex else self._request_timeout,
+            operation_deadline=FLEX_DEADLINE_SECONDS if flex else self._operation_deadline,
             retry_delays=self._retry_delays,
         )
 
@@ -1305,7 +1380,8 @@ def _decode_model[T: BaseModel](schema: type[T], entry: str) -> T | None:
 
 def _usage_fields(label: str, usage: object) -> dict[str, Any]:
     if isinstance(usage, BaseModel):
-        usage = usage.model_dump()
+        # The SDK fills omitted token fields with None; reject explicit null counts only.
+        usage = usage.model_dump(exclude_unset=True)
     if not isinstance(usage, dict):
         raise ProviderError(f"{label} returned a response without usage")
     return usage
