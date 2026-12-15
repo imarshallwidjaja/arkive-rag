@@ -414,6 +414,50 @@ def test_a_chain_of_light_edits_is_one_cluster_holding_every_document() -> None:
     )
 
 
+def test_repeated_units_join_their_cluster_and_keep_their_own_samples() -> None:
+    # The terms recur under other list markers in both documents, and the middle edit once more
+    # after the end of the chain, so each wording appears more than once between the others.
+    middle = AT_THRESHOLD
+    last = middle.replace("Geomatics", "Surveying")
+    embedded = f"Opening words of the section. {TERMS} Closing words of the section."
+    chain = documents(
+        ("p1/a.md", [f"{HEADER}\n| Grid | x | y |\n\n- {TERMS}", embedded, f"1. {TERMS}"]),
+        ("p2/b.md", [f"* {middle}", f"{HEADER}\n| Lines | a | b |", f"2) {TERMS}"]),
+        ("p3/c.md", [f"+ {last}", f"3. {middle}"]),
+    )
+
+    header, prose = clusters(chain)
+
+    assert header == UnitCluster(
+        cluster_id=1,
+        kind="table_header",
+        text=HEADER,
+        holders=(
+            ClusterHolder(section_id="doc_001_sec_001", sample=None),
+            ClusterHolder(section_id="doc_002_sec_002", sample=None),
+        ),
+    )
+    # A section with a unit of its own gives that unit's words; the embedding paragraph gives
+    # the words it shares with the first unit it holds.
+    assert prose == UnitCluster(
+        cluster_id=2,
+        kind="prose",
+        text=f"- {TERMS}",
+        holders=tuple(
+            ClusterHolder(section_id=s, sample=fold_for_quote(text))
+            for s, text in (
+                ("doc_001_sec_001", TERMS),
+                ("doc_001_sec_002", TERMS),
+                ("doc_001_sec_003", TERMS),
+                ("doc_002_sec_001", middle),
+                ("doc_002_sec_003", TERMS),
+                ("doc_003_sec_001", last),
+                ("doc_003_sec_002", middle),
+            )
+        ),
+    )
+
+
 def test_a_cluster_lists_every_holding_section_of_its_own_documents_once() -> None:
     # The disclaimer twice in one document, and a variant of the terms beside the terms.
     repeated = documents(

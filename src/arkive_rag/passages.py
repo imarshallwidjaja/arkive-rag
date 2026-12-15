@@ -529,23 +529,27 @@ def recurring_units(documents: Sequence[TextDocument]) -> tuple[UnitCluster, ...
         for gram in held:
             postings.setdefault(gram, []).append(index)
 
-    def holders(p: _PlacedUnit) -> set[int]:
-        """Every section other than the unit's own that holds it."""
+    def holders(p: _PlacedUnit) -> frozenset[int]:
+        """Every section that holds the unit, its own included."""
         if p.unit.header:
-            return header_sections[p.folded] - {p.section_index}
+            return frozenset(header_sections[p.folded])
         probes = sorted(p.grams, key=lambda g: len(postings.get(g, ())))
-        return {
-            c
-            for g in probes[: _probe_count(len(p.grams))]
-            for c in postings.get(g, ())
-            if c != p.section_index and _held(p.grams, section_grams[c])
-        }
+        candidates = set[int]().union(
+            *(postings.get(g, ()) for g in probes[: _probe_count(len(p.grams))])
+        )
+        return frozenset(c for c in candidates if _held(p.grams, section_grams[c]))
 
-    where = [holders(p) for p in placed]
+    # Units with the same header flag and folded text have the same grams, so the same holders,
+    # and say the same as each other and as the same other units. Only the first of each such
+    # set in canonical order, its representative, is matched; the others join its cluster.
+    representative_of: dict[tuple[bool, str], int] = {}
+    parent = [
+        representative_of.setdefault((p.unit.header, p.folded), n) for n, p in enumerate(placed)
+    ]
+    held_by = {n: holders(placed[n]) for n in representative_of.values()}
     by_section: dict[int, list[int]] = {}
-    for n, p in enumerate(placed):
-        by_section.setdefault(p.section_index, []).append(n)
-    parent = list(range(len(placed)))
+    for n in held_by:
+        by_section.setdefault(placed[n].section_index, []).append(n)
 
     def root(n: int) -> int:
         while parent[n] != n:
@@ -553,12 +557,13 @@ def recurring_units(documents: Sequence[TextDocument]) -> tuple[UnitCluster, ...
             n = parent[n]
         return n
 
-    for n, p in enumerate(placed):
-        # A unit that says the same as `p` lies in a section holding `p`, or in its own.
-        for c in sorted({p.section_index, *where[n]}):
+    for n, held in held_by.items():
+        # A unit that says the same as `placed[n]` has its folded text or holds it both ways,
+        # so the section of that unit's representative, holding the same grams, holds it.
+        for c in sorted(held):
             for m in by_section.get(c, ()):
                 a, b = root(n), root(m)
-                if a != b and p.says_the_same_as(placed[m]):
+                if a != b and placed[n].says_the_same_as(placed[m]):
                     parent[max(a, b)] = min(a, b)
     members: dict[int, list[int]] = {}
     for n in range(len(placed)):
@@ -566,16 +571,20 @@ def recurring_units(documents: Sequence[TextDocument]) -> tuple[UnitCluster, ...
     clusters: list[UnitCluster] = []
     for group in members.values():
         rep = placed[group[0]]
-        holding = {placed[n].section_index for n in group}.union(*(where[n] for n in group))
+        represented = [n for n in group if n in held_by]
+        holding = frozenset[int]().union(*(held_by[n] for n in represented))
         if len({sections[c][0] for c in holding}) < 2:
             continue
         ordered = sorted(holding, key=lambda c: (sections[c][0], c != rep.section_index, c))
         # Per holding section, its first own unit of the cluster and the first unit it holds.
+        # A section holding a unit without one of its own holds its representative too, which
+        # comes first in canonical order.
         own_unit: dict[int, _PlacedUnit] = {}
         held_unit: dict[int, _PlacedUnit] = {}
         for n in group:
             own_unit.setdefault(placed[n].section_index, placed[n])
-            for c in where[n]:
+        for n in represented:
+            for c in held_by[n]:
                 held_unit.setdefault(c, placed[n])
         cluster_holders: list[ClusterHolder] = []
         for c in ordered:
