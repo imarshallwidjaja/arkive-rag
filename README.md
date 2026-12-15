@@ -12,7 +12,7 @@ A team uses one knowledge file for two jobs:
 ## At a glance
 
 - **No data preparation.** Any folder layout works, and nobody has to tag, rename or reformat files in the supported formats. Convert legacy `.doc`, `.ppt` and `.xls` files first, because the build stops when it finds any other file type. Hidden files and folders are skipped. You can add plain-English notes in files named `AGENTS.md` to tell Arkive how the collection fits together.
-- **AI calls happen while building.** Building the knowledge file sends document content to OpenAI. Serving it reads the file on your machine and makes no generative AI calls.
+- **AI calls happen while building.** Building the knowledge file sends document content to OpenAI. An opt-in build option also sends pages that OpenAI refuses to transcribe to OpenCode Go. Serving it reads the file on your machine and makes no generative AI calls.
 - **Serving works mostly offline.** Without an OpenAI key, every tool except meaning-based search works, and drafting ranks past work by keywords alone. With a key, the server sends each search query, and the start of the project notes given for a draft, to OpenAI to compute embeddings.
 - **Build spend has a cap.** The `--max-cost` option stops new paid calls once the estimated spend reaches your limit.
 - **Private data stays out of Git.** Keep client documents and snapshots in a private store outside this repository. `.gitignore` includes rules for snapshots and local evaluation packs. It does not automatically exclude client documents.
@@ -48,6 +48,8 @@ uv run --locked arkive-rag serve /tmp/arkive-examples/coastal-survey-projects.ar
 ```
 
 By default the build reads every file with the larger `gpt-6.1-sol` model at OpenAI's Standard price. `--routing balanced` reads a PDF with the cheaper `gpt-6.1-terra` when no page of the file has a text layer, and `--routing economy` also describes Markdown files with it. `--service-tier flex` asks for OpenAI's slower, half-price Flex tier on the calls that generate text. [Cost and spending limits](docs/security-privacy-and-cost.md#cost-and-spending-limits) explains both.
+
+When OpenAI refuses to transcribe a page, the build stops. `--allow-go-transcription-fallback` sends that page to OpenCode Go instead, and needs a separate `OPENCODE_GO_API_KEY`. [Data boundaries, security, and cost](docs/security-privacy-and-cost.md#data-sent-to-openai-by-situation) explains what that sends and costs.
 
 `search` and `grep` also accept `--filter FACET=VALUE`, `--type` for a document type, and `--versions all` to include superseded drafts. Arkive works out the filter names and document types for each collection, so read them from the `inspect` output first.
 

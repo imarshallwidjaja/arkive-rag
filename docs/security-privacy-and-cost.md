@@ -1,6 +1,6 @@
 # Data boundaries, security, and cost
 
-Arkive sends document content to OpenAI only while it builds a snapshot. After the build, the snapshot is a local file that the server reads without any generative AI calls. The build and evaluation commands, which make paid calls, accept a spending limit.
+Arkive sends document content to OpenAI only while it builds a snapshot. An opt-in build option also sends pages that OpenAI refuses to transcribe to OpenCode Go. After the build, the snapshot is a local file that the server reads without any generative AI calls. The build and evaluation commands, which make paid calls, accept a spending limit.
 
 ![A private vault: documents and the snapshot stay with the team, and only build requests and optional query embeddings go out to OpenAI](assets/privacy-vault-concept.png)
 
@@ -16,6 +16,8 @@ Arkive sends document content to OpenAI only while it builds a snapshot. After t
 | **Rebuild of an unchanged folder with a build cache** | Nothing, when the cache already holds an answer for every request. A different routing preset, or an Arkive version that renders pages or words its requests differently, sends the affected content again. | Everything else. |
 | **Serving with an API key** | The text of each search query, and the first 8,000 characters of the project facts given for a draft, to compute embeddings. No document content is sent. | The snapshot and every tool result. |
 | **Serving without an API key** | Nothing. Every tool except meaning-based search works. | Everything. |
+
+The diagram and table show a build without the transcription fallback. With `arkive-rag build --allow-go-transcription-fallback`, a page transcription request that OpenAI explicitly refuses goes to the DeepSeek model `deepseek-v4.1-flash` on [OpenCode Go](https://opencode.ai/docs/go), a paid model service. That request carries the transcription instructions, the page image, any text layer on the page, the end of the previous page's transcript and, on a retry, the numbers or filenames that the earlier transcript missed. OpenCode Go's terms and your Go workspace's privacy settings govern that data. Builds without the option send nothing to OpenCode Go, and no other step sends it anything. [Transcription fallback to OpenCode Go](appendices/build-and-parsing.md#transcription-fallback-to-opencode-go) in Appendix A gives the exact rules.
 
 The AI assistant that calls Arkive is a separate program. It sends the tool results it receives to whatever model it uses, under that assistant's own data terms.
 
@@ -49,6 +51,8 @@ Arkive uses four fixed OpenAI models:
 **Flex tier.** `arkive-rag build --service-tier flex` asks OpenAI for its Flex tier on the calls that generate text, which halves their price but can be slower. Yes/no checks and embeddings stay at the Standard price. `standard` is the default. If OpenAI cannot serve a Flex call after a few retries, the build stops with an error and does not resend the call at Standard. To finish at Standard, rerun with `--service-tier standard`, the same `--cache` and the same routing preset. The rerun reuses every stored answer whose request is unchanged.
 
 You can also set both choices with the `ARKIVE_ROUTING` and `ARKIVE_SERVICE_TIER` variables, in your shell or in a `.env` file in the working directory. A command-line option wins over both. [Model routing and service tier](appendices/build-and-parsing.md#model-routing-and-service-tier) in Appendix A gives the exact rules.
+
+**Transcription fallback.** Only the `--allow-go-transcription-fallback` flag turns it on. It needs a separate `OPENCODE_GO_API_KEY` from the environment or the working directory's `.env`, preferably injected by a secret manager. Each refused transcription request then costs one more call, to OpenCode Go, and a refused retry of the same page costs another. The spending limit below counts each call at the list cost OpenCode Go reports for it, whether your Go plan's included usage covers it or it draws on your Console balance. A fallback never changes the OpenAI service tier of any call.
 
 **Spending limit.** `arkive-rag build` and the evaluation runner accept `--max-cost <USD>`. Once the estimated spend reaches the limit, no new paid call starts. Calls already in progress can finish and take the total past the limit. The estimate leaves out OpenAI's surcharge for very long prompts. Each build prints its calls, tokens and estimated cost, with the cost of each step. The estimate uses the tier OpenAI reports for each call and counts prompt-cache writes. A call served at a different tier than requested is charged at the served tier, and the build then stops with an error. A call served at a tier Arkive has no price for also stops the build; its tokens are counted but left out of the estimate, and the usage line says that pricing is incomplete. The estimate starts at zero for each run, so the limit applies to each run separately.
 

@@ -47,14 +47,14 @@ The sections below follow the data:
 | Module | Owns |
 | --- | --- |
 | `models.py` | Domain types (readings, observation cards, facets, document roles, feedback lessons, recurring units, glossary entries, the build report, read results and the drafting packet), the provider output schemas, the shared text folding (`fold_text`, `fold_for_quote`, `heading_context`), and the `ArkiveError` hierarchy. |
-| `llm.py` | The `StructuredRequest` protocol, the provider-neutral `Tool`, the `LanguageGateway` protocol, `OpenAIGateway` (every provider call: structured Responses calls with their service tier, Decisions, embeddings, the evaluation harness's agent conversations, the retry policy), `BuildCache`, `UsageMeter` with prices and the spend limit, and `.env` loading. |
+| `llm.py` | The `StructuredRequest` protocol, the provider-neutral `Tool`, the `LanguageGateway` protocol, `OpenAIGateway` (every OpenAI call: structured Responses calls with their service tier, Decisions, embeddings, the evaluation harness's agent conversations, the retry policy), `GoTranscriptionFallback` (the opt-in OpenCode Go page transcription), `BuildCache`, `UsageMeter` with prices, Go list costs and the spend limit, and `.env` loading. |
 | `compiler.py` | Reading (discovery, rendering, the transcription fidelity gate, section stitching, chunk pieces, observation cards with quote location) and binding (IDs, breadcrumbs, embeddings). `compile_corpus` composes reading, induction and binding into a `CompiledCorpus`; `ReaderRouting` names the reading routes a routing preset sends to a second gateway. Its request types (`PageTranscription`, `ObserveSections`, `ConsolidateCard`) own their prompts, output schemas and reasoning efforts. |
 | `induction.py` | Induction: corpus organisation in bounded batches, type canonicalisation, facet binding, version families, feedback lessons, the glossary and the topic guide; the validate-and-retry helper `generate_checked`; support checks. Its request types (`OrganiseCorpus`, `CanonicaliseFacets`, `SelectFacets`, `GroupFacetValues`, `CanonicaliseTypes`, `PartitionVersions`, `ExtractFeedbackLessons`, `WriteGlossary`, `WriteGuide`) own their prompts, schemas and efforts. |
 | `native_formats.py` | What a file's own structure holds, read from its bytes: Excel workbooks (`xlsx_markdown`) and HTML pages (`html_markdown`) as Markdown through Docling's spreadsheet and HTML backends, the Office archive limits (`open_office_archive`), the accepted-revision copy of a Word file (`accepted_revision_copy`), Word comments and tracked changes (`docx_asides`), and PowerPoint speaker notes, comments and chart data (`pptx_supplements`). It is the only module that imports Docling or openpyxl; `compiler` imports it inside the functions that read those formats. |
 | `passages.py` | Text passages, with no I/O: what a unit of section Markdown is (`standing_units`), what an aside (a visual transcript or an annotation) is and its removal (`without_asides`), the one GFM table parser and renderer (`split_table_cells`, `tables`, `render_table`, `abridge_tables`), word 4-gram `shingles` and `containment` with their thresholds, and which units of a corpus recur (`recurring_units`, over plain `TextDocument` records). Induction, the drafting packet and the evaluation harness all measure text with it. |
 | `snapshot.py` | The SQLite schema, the atomic writer, and `TopicSnapshot`, the read-only query surface (facet filters, hybrid search, grep, sections, pages, glossary lookup, document pages and the drafting packet). |
 | `server.py` | `TopicCatalog` (open snapshots keyed by topic), the eleven MCP tools and the server instructions. |
-| `cli.py` | The `arkive-rag` command. It resolves `build`'s `--routing` and `--service-tier`, and it is the only package module that reads `.env` and constructs `OpenAIGateway` (through `query_embedder_for`, which `remote` reuses); the evaluation harness in `evals/` does the same for its own runs. |
+| `cli.py` | The `arkive-rag` command. It resolves `build`'s `--routing`, `--service-tier` and `--allow-go-transcription-fallback`, and it is the only package module that reads `.env` and constructs `OpenAIGateway` (through `query_embedder_for`, which `remote` reuses); the evaluation harness in `evals/` does the same for its own runs. |
 | `pinned_snapshot.py` | `prepare_pinned_snapshot`: one object, pinned by its SHA-256, streamed through the narrow `ObjectStore` protocol into a digest-named file with the byte limit, length and digest checks, and verified cache reuse. It makes no network call itself. |
 | `remote.py` | The `arkive-rag-remote` command: environment settings (`RemoteSettings`), the botocore `S3ObjectStore`, the `BearerGate` ASGI gate and `remote_app`, and `serve_remote`, which opens the catalog before the listener starts. It never reads `.env`. |
 
@@ -949,14 +949,16 @@ card's type, is no feedback and is a family of its own.
 
 ## Provider calls
 
-`OpenAIGateway` is the only provider caller for builds and the evaluation
-harness, and the single owner of retry policy; the SDK clients run with
+`OpenAIGateway` is the only OpenAI caller for builds and the evaluation
+harness, and the single owner of its retry policy; the SDK clients run with
 `max_retries=0`. Domain code describes each call with a request object that
 owns its prompt, output schema and reasoning effort; the gateway owns
 transport. Model IDs are constants in `llm.py`: `DEFAULT_MODEL`
 (`gpt-6.1-sol`), `DECISION_MODEL` (`gpt-6-luna`) and `text-embedding-3-large`
 at 1,536 dimensions, and `gpt-6.1-terra` for routed reading (see Model
-routing). The CLI has no option that names a model.
+routing). The CLI has no option that names a model. The one call that can
+leave OpenAI is the opt-in page transcription fallback to OpenCode Go (see
+[Transcription fallback](#transcription-fallback)).
 
 - `run` sends one structured `responses.parse` call with the request's
   `reasoning.effort`.
@@ -1003,7 +1005,8 @@ routing). The CLI has no option that names a model.
 - A structured response that stops at `max_output_tokens` (starting at
   16,384) is retried once with double the budget. Agent turns allow 16,384
   output tokens.
-- A refusal in a structured response raises `ProviderError`; a
+- A refusal in a structured response raises `ProviderError` (only
+  `transcribe_page` with the fallback enabled continues on OpenCode Go); a
   Decisions refusal returns `None` for that question. Other failures, a body
   that is not JSON, missing or malformed usage, or output that fails schema
   validation raise `ProviderError`. A `judge` probability that is not a
@@ -1110,6 +1113,52 @@ input and output counts raises `ProviderError` unmetered.
 No call is resent at the Standard tier automatically; the
 operator can rerun with `--service-tier standard` and the same cache, which
 reuses every stored response whose key is unchanged.
+
+### Transcription fallback
+
+`build --allow-go-transcription-fallback` is the only switch for the
+fallback: it is off for every preset and tier, has no environment variable,
+and no other command accepts it. `cli.build` constructs
+`GoTranscriptionFallback` (`llm.py`) from `OPENCODE_GO_API_KEY`, which the
+process environment or the working directory's `.env` supplies, before
+`check_build_paths` or any call. A missing, blank or unresolved key (starting
+with `op://`, `$` or `{`, or containing whitespace) raises `ProviderError`, as
+does any key that is not printable ASCII after trimming.
+Both reader gateways share the one instance.
+
+With the switch set, `OpenAIGateway.run` hands `transcribe_page` alone to
+OpenCode Go, and only after a metered OpenAI response ends with `incomplete`
+reason `content_filter` or completes with an explicit refusal (`_refused`).
+The fallback works per refused request: a fidelity retry starts at OpenAI
+again and can make a second Go call, and a Go transcript passes the same
+fidelity gate. It sends the same instructions plus `GO_PAGE_INSTRUCTION`
+(keep literal page text in blocks and generated descriptions in visuals), the
+WebP page image, native text, previous-page transcript tail and, on a
+fidelity retry, the missing anchors to `deepseek-v4.1-flash` through chat
+completions with thinking disabled. Each request is one attempt
+(`max_retries=0`, 300 s timeout, `max_tokens=8192`, no truncation retry) on a
+client that follows no redirects, ignores environment proxies and sends no
+`OPENAI_CUSTOM_HEADERS`, organization or project headers. Retry exhaustion,
+timeouts, rate limits, quota, tier mismatches, parse or schema failures,
+empty transcripts and every other operation keep their OpenAI behaviour. A
+failed Go call raises `ProviderError`.
+
+The spend limit is checked again before the Go call. `UsageMeter.record_go`
+adds the reported `usage.opencode.list_cost`, not a `PRICES` entry, whether
+the plan allowance or the Console balance pays, and records it before the
+answer is validated, so a refused or invalid answer with valid usage is
+counted. Malformed or inconsistent usage raises `ProviderError` unmetered.
+The OpenAI service tier never changes.
+
+Go answers are cached under their own provenance key derived from the OpenAI
+request key, which excludes the tier. A warm build reuses them only with the
+switch set and a resolved key, under either tier; without the switch it
+ignores them and calls OpenAI again. `build_settings.go_transcription_fallback`
+records `enabled`, `model` and `uses` (Go answers used, cached ones
+included), and `build` prints uses and cache hits. Schema `7.0` is
+unchanged. [Transcription fallback to OpenCode
+Go](appendices/build-and-parsing.md#transcription-fallback-to-opencode-go) in
+Appendix A has the operator description.
 
 ## Snapshot file
 

@@ -8,7 +8,7 @@ Open the nearest file below when your work enters its directory:
 
 | Directory | Read | Owns |
 | --- | --- | --- |
-| `src/arkive_rag/` | [`src/arkive_rag/AGENTS.md`](src/arkive_rag/AGENTS.md) | Package module boundaries, schema `7.0` hard-cut rules, path-hash IDs, fixed OpenAI models, prompt/MCP byte ceilings, and `prepare_draft` packing invariants. |
+| `src/arkive_rag/` | [`src/arkive_rag/AGENTS.md`](src/arkive_rag/AGENTS.md) | Package module boundaries, schema `7.0` hard-cut rules, path-hash IDs, fixed provider models and the transcription fallback, prompt/MCP byte ceilings, and `prepare_draft` packing invariants. |
 | `evals/` | [`evals/AGENTS.md`](evals/AGENTS.md) | `arkive-eval-pack/3` harness, preflight/leak guards, frozen oracle control rules, example corpora/packs, and Docker `opencode_check`. |
 | `tests/` | [`tests/AGENTS.md`](tests/AGENTS.md) | Offline-only test invariant, `.env` isolation, owning test-file map, and targeted pytest invocations. |
 | `docs/` | [`docs/AGENTS.md`](docs/AGENTS.md) | Human documentation suite, strict public-corpus-only PII rule, and visual assets (`docs/assets/`). |
@@ -31,7 +31,7 @@ uv run --locked pytest -o cache_dir="$SCRATCH/pytest-cache" --basetemp="$SCRATCH
 uv build --out-dir "$SCRATCH/dist"
 ```
 
-Run checks in that order (`ruff check` -> `ruff format --check` -> `mypy` -> `pytest` -> `uv build`). `pytest` is strictly offline; run real OpenAI calls only via `arkive-rag build`, `python -m evals.run`, or `python -m evals.opencode_check` with an explicit `--max-cost`.
+Run checks in that order (`ruff check` -> `ruff format --check` -> `mypy` -> `pytest` -> `uv build`). `pytest` is strictly offline; run real paid provider calls (OpenAI, or OpenCode Go through the build's transcription fallback) only via `arkive-rag build`, `python -m evals.run`, or `python -m evals.opencode_check` with an explicit `--max-cost`.
 
 ## Names and repo layout
 

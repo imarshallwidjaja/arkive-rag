@@ -12,7 +12,7 @@ The build turns a folder of PDF (`.pdf`), Word (`.docx`), PowerPoint (`.pptx`), 
 
 [Open the interactive diagram](../assets/build-pipeline.html)
 
-The diagram shows the default `quality` route. [Model routing and service tier](#model-routing-and-service-tier) lists the steps a routing preset changes.
+The diagram shows the default `quality` route without the [transcription fallback to OpenCode Go](#transcription-fallback-to-opencode-go). [Model routing and service tier](#model-routing-and-service-tier) lists the steps a routing preset changes.
 
 ## Reading each document
 
@@ -61,7 +61,7 @@ Their text is split into sections the same way as a Markdown file, and each sect
 
 ### Page transcription and checks
 
-For each rendered page, the model that the [routing preset](#model-routing-and-service-tier) selects, at low reasoning effort, receives the page image, the page's text layer, and the last 1,200 characters transcribed from the previous page. It returns headings, paragraphs, tables and lists, plus separate descriptions of charts, maps and diagrams. The request asks the model to transcribe values that exist only inside a chart image into that description.
+For each rendered page, the model that the [routing preset](#model-routing-and-service-tier) selects, at low reasoning effort, receives the page image, the page's text layer, and the last 1,200 characters transcribed from the previous page. It returns headings, paragraphs, tables and lists, plus separate descriptions of charts, maps and diagrams. The request asks the model to transcribe values that exist only inside a chart image into that description. When OpenAI refuses a page, the build stops with an error, unless the [transcription fallback to OpenCode Go](#transcription-fallback-to-opencode-go) is turned on.
 
 Two checks guard each page:
 
@@ -127,7 +127,7 @@ A snapshot holds:
 | Text-based filter values, version-group screening and support checks | `gpt-6-luna`, through OpenAI's Decisions API | One per document for text-based filters, one per candidate version group, one per glossary definition, and one per section that holds reviewer lessons. |
 | Chunk vectors | `text-embedding-3-large` | In batches over the whole collection. |
 
-The counts are the baseline. Reruns after rejected output, high-effort transcription retries, and support checks split into several requests for size add calls.
+The counts are the baseline. Reruns after rejected output, high-effort transcription retries, and support checks split into several requests for size add calls. With the [transcription fallback](#transcription-fallback-to-opencode-go) turned on, each transcription request that OpenAI refuses adds one OpenCode Go call.
 
 With `--cache`, every model response is stored under a hash of its request. A generation request's hash covers the step, model, reasoning effort, instructions, text, output schema and any page image, and a page's text includes the end of the previous page's transcript. The service tier is not part of it, so a stored response is reused under either tier and under any routing preset that sends the same request to the same model. A Decisions request's hash covers the step, model, evidence and questions, and an embedding request's hash covers the model, dimensions and texts.
 
@@ -178,6 +178,29 @@ When OpenAI cannot serve a Flex call, Arkive retries it a bounded number of time
 ### Cost estimate and spending limit
 
 The estimate prices each response at the tier OpenAI reports for it. When that differs from the tier Arkive asked for, the response is charged at the served tier and the build stops with an error. A tier Arkive has no price for also stops the build: its tokens are still counted, but the estimate leaves them out and the usage line says that pricing is incomplete. The estimate also counts tokens written to OpenAI's prompt cache. `build` prints the estimate of each step, model and tier. `--max-cost` stops new paid calls once the estimate reaches the limit. The estimate starts at zero for each run, so after an interrupted build the limit covers only the spend of the rerun.
+
+## Transcription fallback to OpenCode Go
+
+`arkive-rag build --allow-go-transcription-fallback` lets a page transcription request that OpenAI refuses finish on a second provider, [OpenCode Go](https://opencode.ai/docs/go). The flag is the only way to turn it on: it is off by default under every routing preset and service tier, no environment variable or `.env` setting enables it, and no other command accepts it.
+
+With the flag set, a transcription request goes to OpenCode Go only after OpenAI refuses it explicitly, in one of two ways:
+
+- the response is incomplete because OpenAI's content filter stopped it (`incomplete`, reason `content_filter`);
+- the response completes with an explicit refusal.
+
+Arkive then sends the same request to `deepseek-v4.1-flash` on OpenCode Go's paid API, through its chat completions endpoint, with thinking turned off. The request carries the transcription instructions, the page image as WebP, the page's text layer when it has one, and the end of the previous page's transcript. A retry request that names missing numbers or filenames also carries those values.
+
+The fallback works per refused request, not per page. An OpenCode Go transcript goes through the same checks as any other. A high-effort retry starts at OpenAI again, so a page whose retry is also refused makes a second OpenCode Go call.
+
+Every other failure is handled exactly as it is without the flag and never goes to OpenCode Go: exhausted retries, timeouts, rate limits and quota errors, an unexpected service tier, output that fails to parse or validate, and an empty transcript. Document records, the organising pass, the yes/no checks and search vectors never use OpenCode Go. Each OpenCode Go request is a single attempt with a 300-second timeout and at most 8,192 output tokens. Arkive does not retry it, follow redirects, or use proxy settings from the environment. When the OpenCode Go call itself fails, the build stops with that error.
+
+**Setup.** The flag needs `OPENCODE_GO_API_KEY`, an OpenCode Go API key that is separate from `OPENAI_API_KEY`. Arkive reads it from the environment, or from a `.env` file in the working directory when the environment does not set it, like `OPENAI_API_KEY`. Prefer injecting it at run time, for example from a secret manager. The build checks the key before it reads the folder or makes any call, and stops when it is missing, empty, or still an unresolved placeholder, such as a value that starts with `op://`, `$` or `{`. After surrounding whitespace is trimmed, the key must be printable ASCII with no whitespace inside it. The OpenCode Console manages the Go subscription, the workspace privacy settings, usage limits and any balance. The [OpenCode Go documentation](https://opencode.ai/docs/go) describes them.
+
+**Cost.** OpenCode Go calls count toward the same `--max-cost` estimate as OpenAI calls. Arkive does not price them from its own price table. It adds the list cost that OpenCode Go reports with each response (`usage.opencode.list_cost`), whether the Go plan's included usage covers the call or the call draws on the Console balance. A call whose usage is valid is counted even when its answer is refused or invalid. A response with missing or inconsistent usage stops the build and is not counted. `--service-tier` applies only to OpenAI calls, and a fallback never changes the tier of any OpenAI call.
+
+**Cache.** With `--cache`, OpenCode Go answers are stored as entries separate from OpenAI answers. A rebuild reuses a stored OpenCode Go answer only with the flag set and the key resolved, and then reuses it under either service tier. A rebuild without the flag ignores those entries, sends the page to OpenAI again, and can pay for another refusal.
+
+`build` prints a line with the number of OpenCode Go answers used and how many came from the cache. The snapshot's build settings record `go_transcription_fallback`: whether it was enabled, the model, and the number of answers used, including cached ones. Snapshots stay at schema `7.0`. [Data boundaries, security, and cost](../security-privacy-and-cost.md#data-sent-to-openai-by-situation) describes what this sends off the machine.
 
 ## Worked example
 
