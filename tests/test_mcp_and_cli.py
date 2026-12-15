@@ -896,6 +896,188 @@ def test_cli_build_rejects_outputs_in_the_corpus_before_any_work(
     assert sorted(p.name for p in (corpus / "p1").iterdir()) == ["memo.md"]
 
 
+def _build_api(monkeypatch: pytest.MonkeyPatch) -> ScriptedOpenAI:
+    api = ScriptedOpenAI()
+    default = api._default
+
+    def serve(path: str, body: dict[str, Any]) -> dict[str, Any]:
+        result = default(path, body)
+        if path == "/responses":
+            result.update(service_tier=body.get("service_tier"), model=body["model"])
+        return result
+
+    monkeypatch.setattr(api, "_default", serve)
+    monkeypatch.setattr(cli, "OpenAIGateway", api.gateway)
+    return api
+
+
+FACET_MAP = (
+    b'{"name":"stage","description":"Review stage",'
+    b'"values":{"Ready":"For issue","In-progress":"Under review"},'
+    b'"assignments":{"b.md":"Ready","p/a.md":"In-progress"}}'
+)
+
+
+@pytest.mark.parametrize(
+    ("original", "replacement", "reason"),
+    [
+        (b"stage", b"\xff", "UTF-8"),
+        (b"{", b"[", "JSON"),
+        (b"stage", b"\\ud800", "name"),
+        (b'{"name"', b'{"name":"stage","name"', "duplicate"),
+        (b'{"name"', b'{"extra":0,"name"', "extra"),
+        (b'"name"', b'"wrong"', "name"),
+        (b"stage", b" stage", "snake_case"),
+        (b"stage", b" ", "snake_case"),
+        (b"Review stage", b" ", "blank"),
+        (b'"For issue"', b'{"aliases":[]}', "values"),
+        (b'"Ready":"For issue"', b'"Ready":"x","Ready":"For issue"', "duplicate"),
+        (b'"Ready":"For issue"', b'"IN\\u2013PROGRESS":"x"', "twice"),
+        (b"Ready", b" Ready", "whitespace"),
+        (b"Ready", b" ", "whitespace"),
+        pytest.param(b"Ready", b"R" * 601, "600 characters", id="oversized-label"),
+        (b'"Ready":"For issue",', b"", "undeclared"),
+        (b'"b.md":"Ready"', b'"b.md":["Ready"]', "assignments"),
+        (b'"b.md":"Ready"', b'"b.md":"Ready","b.md":"Ready"', "duplicate"),
+        (b'"b.md":"Ready"', b'"b.md":"In-progress"', "unused"),
+        (b'"b.md":"Ready",', b"", "missing assignment"),
+        (b'"p/a.md"', b'"p/AGENTS.md":"Ready","p/a.md"', "unexpected path"),
+        (b"p/a.md", b"/p/a.md", "unexpected path"),
+        (b"p/a.md", b"p/../p/a.md", "unexpected path"),
+        (b"p/a.md", b"p/*.md", "unexpected path"),
+        (b"p/a.md", b"p\\\\a.md", "unexpected path"),
+        (b"p/a.md", b"p//a.md", "unexpected path"),
+        (b"p/a.md", b"p/A.md", "unexpected path"),
+        (b"p/a.md", b"p/.hidden.md", "unexpected path"),
+        (
+            FACET_MAP,
+            b'{"name":"stage","description":"Stage","values":{"A":"First"},'
+            b'"assignments":{"b.md":"A","p/a.md":"A"}}',
+            "at least two",
+        ),
+    ],
+)
+def test_cli_invalid_facet_map_stops_before_reading_documents_or_opening_the_cache(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    original: bytes,
+    replacement: bytes,
+    reason: str,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    api = _build_api(monkeypatch)
+    (tmp_path / "docs/p").mkdir(parents=True)
+    for name in ("b.md", "p/a.md", "p/AGENTS.md", "p/.hidden.md"):
+        (tmp_path / "docs" / name).write_bytes(b"\xff")  # Reading a document would fail.
+    Path("map.json").write_bytes(FACET_MAP.replace(original, replacement))
+    Path("old.db").write_bytes(b"previous snapshot")
+    result = CliRunner().invoke(
+        app, ["build", "docs", "-o", "old.db", "--cache", "cache", "--facet-map", "map.json"]
+    )
+    assert result.exit_code == 1 and "facet map" in result.stderr, result.output
+    assert reason in result.stderr
+    assert api.request_count == 0 and not Path("cache").exists()
+    assert Path("old.db").read_bytes() == b"previous snapshot"
+
+
+def test_cli_protects_the_facet_map_from_build_outputs_and_rejects_unsafe_inputs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    Path("docs/p").mkdir(parents=True)
+    Path("docs/p/a.md").write_bytes(FACET_MAP)
+    Path("docs/b.md").write_text("B")
+    Path("map").write_bytes(FACET_MAP)
+    Path("alias").symlink_to("map")
+    Path("link").hardlink_to("map")
+    Path("source-copy").hardlink_to("docs/p/a.md")
+    Path("data-wal").write_bytes(FACET_MAP)
+    Path("docs/.map").write_bytes(FACET_MAP)
+    for path, output, cache, reason in [
+        ("map", "map", "cache", "overlaps"),
+        ("map", "alias", "cache", "overlaps"),
+        ("map", "out", "link", "overlaps"),
+        ("map", "out", "map", "overlaps"),
+        ("data-wal", "out", "data", "overlaps"),
+        ("source-copy", "out", "cache", "corpus file"),
+        ("docs/.map", "out", "cache", "outside"),
+        ("alias", "out", "cache", "regular file"),
+        ("docs", "out", "cache", "regular file"),
+        ("absent", "out", "cache", "cannot read"),
+    ]:
+        result = CliRunner().invoke(
+            app, ["build", "docs", "-o", output, "--cache", cache, "--facet-map", path]
+        )
+        assert result.exit_code == 1 and reason in result.stderr, result.output
+        assert Path("map").read_bytes() == FACET_MAP
+        assert not Path("out").exists() and not Path("cache").exists()
+
+
+def test_cli_facet_map_reuses_readings_and_reaches_guide_embeddings_and_filtered_reads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    for key in ("ARKIVE_ROUTING", "ARKIVE_SERVICE_TIER"):
+        monkeypatch.delenv(key, raising=False)
+    api = _build_api(monkeypatch)
+    Path("docs/p").mkdir(parents=True)
+    Path("docs/p/AGENTS.md").write_text("Treat stage as content-bound.")
+    Path("docs/p/a.md").write_text("# Review\n\nInspect the harbour.")
+    Path("docs/b.md").write_text("# Heading only")
+    # A heading-only document still carries the full label in paged results.
+    ready = "Ready" + "\u00e9" * 595
+    data = FACET_MAP.replace(b"Ready", ready.encode())
+    Path("map.json").write_bytes(data)
+    args = ["build", "docs", "-o", "out.db", "--cache", "cache"]
+    runner = CliRunner()
+
+    ordinary = runner.invoke(app, args)
+    assert ordinary.exit_code == 0, ordinary.output
+    with TopicSnapshot.open(Path("out.db")) as snap:
+        assert "facet_map" not in snap.build_settings and not snap.facets
+        fingerprint = snap.corpus_fingerprint
+    initial = api.request_count
+    mapped = runner.invoke(app, [*args, "--facet-map", "map.json"])
+    assert mapped.exit_code == 0, mapped.output
+    assert [e.path for e in api.exchanges[initial:]] == ["/responses", "/embeddings"]
+    guide, embed = api.exchanges[initial:]
+    assert guide.body["text"]["format"]["name"] == "GuideDraft"
+    prompt = guide.body["input"][0]["content"][0]["text"]
+    assert "stage (curator-assigned" in prompt and "In-progress, Ready" in prompt
+    assert "not inferred" in prompt and "even if curator notes disagree" in prompt
+    assert "p/a.md" not in prompt and "b.md" not in prompt
+    assert [s.startswith("[stage: In-progress |") for s in embed.body["input"]] == [False, True]
+
+    warm = runner.invoke(app, [*args, "--facet-map", "map.json"])
+    assert warm.exit_code == 0 and api.request_count == initial + 2, warm.output
+    with TopicSnapshot.open(Path("out.db")) as snap:
+        assert snap.build_settings["facet_map"] == {
+            "name": "stage",
+            "sha256": hashlib.sha256(data).hexdigest(),
+        }
+        assert snap.corpus_fingerprint == fingerprint
+        (stage,) = snap.guide().facets
+        assert (stage.binding, stage.document_count) == ("content", 2)
+        assert [(v.value, v.description, v.folders, v.aliases) for v in stage.values] == [
+            ("In-progress", "Under review", (), ()),
+            (ready, "For issue", (), ()),
+        ]
+        assert {d.rel_path: d.facets for d in snap.list_documents()} == {
+            "b.md": {"stage": [ready]},
+            "p/AGENTS.md": {},
+            "p/a.md": {"stage": ["In-progress"]},
+        }
+        page = snap.list_documents_page(filters={"stage": ready.lower()})
+        assert [(d.doc_id, d.facets["stage"]) for d in page.documents] == [
+            (document_id("b.md"), [ready])
+        ]
+        embed_query = api.gateway().embed_query
+        hits = snap.search("harbour", embed_query, filters={"stage": "IN\u2013PROGRESS"}).hits
+        assert [h.doc_id for h in hits] == [document_id("p/a.md")]
+        assert not snap.search("harbour", embed_query, filters={"stage": ready}).hits
+
+
 def test_cli_build_that_reaches_the_spend_limit_exits_with_its_usage_and_no_snapshot(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -942,17 +1124,7 @@ def test_cli_build_routing_precedence_metadata_and_cache_reuse(
     corpus = tmp_path / "corpus"
     corpus.mkdir()
     (corpus / "memo.md").write_text("# Memo\n\nSite inspection.")
-    api = ScriptedOpenAI()
-    default = api._default
-
-    def serve(path: str, body: dict[str, Any]) -> dict[str, Any]:
-        result = default(path, body)
-        if path == "/responses":
-            result.update(service_tier=body.get("service_tier"), model=body["model"])
-        return result
-
-    monkeypatch.setattr(api, "_default", serve)
-    monkeypatch.setattr(cli, "OpenAIGateway", api.gateway)
+    api = _build_api(monkeypatch)
 
     def build(name: str, *options: str) -> dict[str, Any]:
         output = tmp_path / f"{name}.db"

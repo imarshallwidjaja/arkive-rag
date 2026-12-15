@@ -24,6 +24,7 @@ import math
 import os
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 import threading
@@ -42,8 +43,16 @@ from xml.etree import ElementTree
 import pypdfium2 as pdfium
 import pypdfium2.raw as pdfium_c
 from PIL import Image
+from pydantic import BaseModel, ValidationError
 
-from arkive_rag.induction import INDUCTION_EFFORTS, Checked, generate_checked, induce
+from arkive_rag.induction import (
+    INDUCTION_EFFORTS,
+    Checked,
+    FacetMap,
+    check_facets,
+    generate_checked,
+    induce,
+)
 from arkive_rag.llm import Effort, LanguageGateway
 from arkive_rag.models import (
     MAX_RENDER_SIDE_PX,
@@ -63,6 +72,8 @@ from arkive_rag.models import (
     DocumentReading,
     DocumentRole,
     Facet,
+    FacetDraft,
+    FacetValueDraft,
     LocatedAttribute,
     MissingDependencyError,
     ObservationCard,
@@ -79,6 +90,7 @@ from arkive_rag.models import (
     UnsafePathError,
     UnsupportedFormatError,
     document_id,
+    fold_facet_label,
     fold_for_quote,
     fold_text,
     heading_context,
@@ -106,6 +118,8 @@ SUPPORTED_SUFFIXES: dict[str, SourceFormat] = {
     ".htm": "html",
 }
 CURATOR_NOTE_NAME = "AGENTS.md"
+# Document listings, outlines and search hits return assigned labels in full.
+MAX_MAPPED_LABEL_CHARS = 600
 PROSE_CHUNK_CHARS = 1800
 WHOLE_TABLE_CHARS = 2400
 TABLE_PIECE_CHARS = 2000
@@ -475,6 +489,104 @@ def discover_corpus(corpus_dir: Path) -> list[SourceFile]:
             )
         sources.append(SourceFile(rel.as_posix(), path, fmt, path.lstat().st_size))
     return sources
+
+
+class _FacetMapInput(BaseModel, extra="forbid", strict=True, str_min_length=1):
+    name: str
+    description: str
+    values: dict[str, str]
+    assignments: dict[str, str]
+
+
+def _unique_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ArkiveError(f"facet map: duplicate JSON key {key[:160]!r}")
+        result[key] = value
+    return result
+
+
+def _parse_facet_map(data: bytes, paths: set[str]) -> FacetMap:
+    try:
+        raw = json.loads(data.decode("utf-8"), object_pairs_hook=_unique_keys)
+        spec = _FacetMapInput.model_validate(raw)
+    except ValidationError as exc:
+        error = exc.errors(include_input=False)[0]
+        field = ".".join(map(str, error["loc"])) or "root"
+        raise ArkiveError(f"facet map: {field[:160]!r}: {error['msg']}") from exc
+    except (ValueError, RecursionError) as exc:
+        raise ArkiveError(f"facet map: expected UTF-8 JSON: {exc}") from exc
+
+    if not spec.description.strip() or any(not d.strip() for d in spec.values.values()):
+        raise ArkiveError("facet map: descriptions must not be blank")
+    for label in spec.values:
+        if label != label.strip():
+            raise ArkiveError("facet map: value labels must not have surrounding whitespace")
+        if len(label) > MAX_MAPPED_LABEL_CHARS:
+            raise ArkiveError(
+                f"facet map: label {label[:80]!r} exceeds {MAX_MAPPED_LABEL_CHARS} characters"
+            )
+    draft = FacetDraft(
+        name=spec.name,
+        description=spec.description,
+        values=[
+            FacetValueDraft(value=label, description=spec.values[label], aliases=[], folders=[])
+            for label in sorted(spec.values, key=fold_facet_label)
+        ],
+    )
+    facets, errors = check_facets([draft], frozenset())
+    if errors:
+        raise ArkiveError(f"facet map: {errors[0][:240]}")
+    if extra := spec.assignments.keys() - paths:
+        raise ArkiveError(
+            f"facet map: unexpected path {min(extra)[:160]!r}; use exact corpus-relative paths"
+            " and omit curator notes"
+        )
+    if missing := paths - spec.assignments.keys():
+        raise ArkiveError(f"facet map: missing assignment for {min(missing)[:160]!r}")
+    for path, label in spec.assignments.items():
+        if label not in spec.values:
+            raise ArkiveError(f"facet map: undeclared label {label[:80]!r} for {path[:160]!r}")
+    if unused := spec.values.keys() - set(spec.assignments.values()):
+        raise ArkiveError(f"facet map: unused label {min(unused)[:80]!r}")
+    if len(spec.values) < 2:
+        raise ArkiveError("facet map: assign at least two distinct values")
+    return FacetMap(facets[0], spec.assignments, hashlib.sha256(data).hexdigest())
+
+
+@dataclass(frozen=True)
+class MappedCorpus:
+    """Keep a validated facet map with the exact discovery it covers."""
+
+    root: Path
+    sources: list[SourceFile]
+    facet_map: FacetMap
+
+    @classmethod
+    def load(cls, root: Path, path: Path, *, outputs: Sequence[Path] = ()) -> MappedCorpus:
+        try:
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode):
+                raise UnsafePathError("facet map must be a regular file, not a symlink")
+            if path.resolve().is_relative_to(root.resolve()):
+                raise UnsafePathError("facet map must be outside the corpus directory")
+            for output in outputs:
+                with suppress(FileNotFoundError):
+                    if os.path.samestat(info, output.resolve().stat()):
+                        raise UnsafePathError(f"facet map overlaps build output or cache: {output}")
+            sources = discover_corpus(root)
+            if info.st_nlink > 1 and any(os.path.samestat(info, s.path.stat()) for s in sources):
+                raise UnsafePathError("facet map must not also be a corpus file")
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as handle:
+                if not os.path.samestat(info, os.fstat(fd)):
+                    raise UnsafePathError("facet map changed during discovery")
+                data = handle.read()
+        except OSError as exc:
+            raise ConversionError(f"cannot read facet map {path}: {exc}") from exc
+        paths = {source.rel_path for source in sources if not source.is_curator_note}
+        return cls(root, sources, _parse_facet_map(data, paths))
 
 
 def assign_document_ids(sources: Sequence[SourceFile]) -> list[str]:
@@ -3316,7 +3428,7 @@ def _effort_settings() -> dict[str, str]:
 
 
 def compile_corpus(
-    corpus_dir: Path,
+    corpus_dir: Path | MappedCorpus,
     gateway: LanguageGateway,
     *,
     topic: str,
@@ -3325,7 +3437,12 @@ def compile_corpus(
     render_cache: RenderCache | None = None,
     routing: ReaderRouting | None = None,
 ) -> CompiledCorpus:
-    sources = discover_corpus(corpus_dir)
+    facet_map = None
+    if isinstance(corpus_dir, MappedCorpus):
+        sources, facet_map = corpus_dir.sources, corpus_dir.facet_map
+        corpus_dir = corpus_dir.root
+    else:
+        sources = discover_corpus(corpus_dir)
     doc_ids = assign_document_ids(sources)
     # Set by the first failed read: a read that a worker starts after it does no work, so
     # reads already handed to workers stop at once rather than when cancellation reaches them.
@@ -3379,7 +3496,9 @@ def compile_corpus(
         CorpusDocument(doc_id, source.rel_path, reading)
         for doc_id, source, (_, reading) in zip(doc_ids, sources, results, strict=True)
     )
-    knowledge = induce(documents, notes, gateway, topic=topic, max_concurrency=max_concurrency)
+    knowledge = induce(
+        documents, notes, gateway, topic=topic, max_concurrency=max_concurrency, facet_map=facet_map
+    )
     compiled = tuple(
         bind_document(
             d,
@@ -3405,6 +3524,8 @@ def compile_corpus(
             "max_render_side_px": MAX_RENDER_SIDE_PX,
         },
     }
+    if facet_map:
+        settings["facet_map"] = {"name": facet_map.facet.name, "sha256": facet_map.sha256}
     return CompiledCorpus(
         corpus_dir=corpus_dir,
         topic=topic,

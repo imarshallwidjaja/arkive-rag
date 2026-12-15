@@ -14,7 +14,7 @@ from typing import Annotated, Literal
 
 import typer
 
-from arkive_rag.compiler import ReaderRouting, ReducedPreset, compile_corpus
+from arkive_rag.compiler import MappedCorpus, ReaderRouting, ReducedPreset, compile_corpus
 from arkive_rag.llm import (
     GO_MODEL,
     QUERY_DEADLINE_SECONDS,
@@ -129,6 +129,12 @@ def build(
             " calls in flight can pass it, and the estimate ignores the long-context surcharge."
         ),
     ] = None,
+    facet_map: Annotated[
+        Path | None,
+        typer.Option(
+            help="External JSON assigning one facet value to every document except curator notes."
+        ),
+    ] = None,
 ) -> None:
     """Compile CORPUS_DIR into a snapshot file."""
     slug = topic or _slug(corpus_dir.resolve().name)
@@ -141,7 +147,14 @@ def build(
             if allow_go_transcription_fallback
             else None
         )
-        check_build_paths(corpus_dir, output, *([cache] if cache else []))
+        outputs = [output] if cache is None else [output, cache]
+        check_build_paths(corpus_dir, *outputs)
+        inputs: Path | MappedCorpus = corpus_dir
+        if facet_map:
+            if cache:
+                # SQLite also writes or removes these files beside the cache.
+                outputs.extend(Path(f"{cache.resolve()}{s}") for s in ("-wal", "-shm", "-journal"))
+            inputs = MappedCorpus.load(corpus_dir, facet_map, outputs=outputs)
         build_cache = BuildCache(cache) if cache else None
         try:
             make_gateway = partial(
@@ -156,7 +169,7 @@ def build(
             if routing != "quality":
                 readers = ReaderRouting(routing, make_gateway(model=TERRA_MODEL))
             corpus = compile_corpus(
-                corpus_dir,
+                inputs,
                 gateway,
                 topic=slug,
                 title=title or slug,

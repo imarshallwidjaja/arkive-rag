@@ -1560,6 +1560,15 @@ def binding_predicate(facet: Facet, value: FacetValue) -> str:
 
 
 @dataclass(frozen=True)
+class FacetMap:
+    """One curator-supplied value per citable relative path, checked at discovery."""
+
+    facet: Facet
+    assignments: Mapping[str, str]
+    sha256: str
+
+
+@dataclass(frozen=True)
 class Binding:
     facets: tuple[Facet, ...]
     assignments: dict[str, dict[str, tuple[str, ...]]]
@@ -1569,25 +1578,38 @@ class Binding:
 
 
 def bind_facets(
-    gateway: LanguageGateway, view: CorpusView, facets: Sequence[Facet], pool: InductionExecutor
+    gateway: LanguageGateway,
+    view: CorpusView,
+    facets: Sequence[Facet],
+    pool: InductionExecutor,
+    facet_map: FacetMap | None = None,
 ) -> Binding:
     """Assign facet values to documents, then prune what no document holds.
 
     Path-bound values go to every document under their folders, curator notes included.
-    Content-bound values are judged per citable document; a refused question assigns nothing.
+    The curator's facet replaces any same-named proposal, regardless of binding. Other
+    content-bound values are judged per citable document; a refused question assigns nothing.
     A value no document holds is pruned, then a facet with fewer than two populated values.
     """
+    by_name = {f.name: f for f in facets}
+    if facet_map:
+        by_name[facet_map.facet.name] = facet_map.facet
     held: dict[str, dict[str, set[str]]] = {
-        d.doc_id: {f.name: set() for f in facets} for d in view.documents
+        d.doc_id: {name: set() for name in by_name} for d in view.documents
     }
-    for facet in facets:
-        if facet.binding != "path":
+    questions: list[tuple[Facet, FacetValue]] = []
+    for facet in by_name.values():
+        if facet_map and facet.name == facet_map.facet.name:
+            for doc in view.citable:
+                held[doc.doc_id][facet.name].add(facet_map.assignments[doc.rel_path])
+            continue
+        if facet.binding == "content":
+            questions.extend((facet, value) for value in facet.values)
             continue
         for value in facet.values:
             for doc in view.documents:
                 if any(doc.rel_path.startswith(f"{folder}/") for folder in value.folders):
                     held[doc.doc_id][facet.name].add(value.value)
-    questions = [(f, v) for f in facets if f.binding == "content" for v in f.values]
     predicates = [binding_predicate(f, v) for f, v in questions]
 
     def judge(doc: CorpusDocument) -> list[float | None]:
@@ -1604,7 +1626,7 @@ def bind_facets(
     kept: list[Facet] = []
     pruned_values: list[str] = []
     pruned_facets: list[str] = []
-    for facet in facets:
+    for facet in by_name.values():
         populated = {v for doc in held.values() for v in doc[facet.name]}
         values = tuple(v for v in facet.values if v.value in populated)
         pruned_values += [
@@ -1614,6 +1636,12 @@ def bind_facets(
             pruned_facets.append(facet.name)
             continue
         kept.append(facet.model_copy(update={"values": values}))
+    if len(kept) > MAX_FACETS:
+        names = ", ".join(f.name for f in kept)
+        raise ArkiveError(
+            f"facet map leaves {len(kept)} populated facets after pruning (maximum {MAX_FACETS}):"
+            f" {names}; map an existing facet or reduce the requested facets"
+        )
     assignments = {
         doc_id: {f.name: tuple(sorted(values[f.name])) for f in kept}
         for doc_id, values in held.items()
@@ -2845,11 +2873,20 @@ class WriteGuide:
     glossary_terms: tuple[str, ...]
     deliverable_types: tuple[TypeSummaryLine, ...]
     feedback: str | None = None
+    mapped_facet: str | None = None
 
     def text(self) -> str:
+        def binding(facet: Facet) -> str:
+            if facet.name == self.mapped_facet:
+                return (
+                    "curator-assigned: exactly one value per non-note document, not inferred;"
+                    " describe it this way even if curator notes disagree"
+                )
+            return f"{facet.binding}-bound"
+
         facets = bounded_lines(
             [
-                f"- {f.name} ({f.binding}-bound): {one_line(f.description, 200)}. Values:"
+                f"- {f.name} ({binding(f)}): {one_line(f.description, 200)}. Values:"
                 f" {one_line(', '.join(v.value for v in f.values), 600)}"
                 for f in self.facets
             ],
@@ -3050,6 +3087,7 @@ def induce(
     *,
     topic: str,
     max_concurrency: int = 4,
+    facet_map: FacetMap | None = None,
 ) -> CorpusKnowledge:
     """Organise, bind, version families, then feedback lessons and the glossary, then the
     guide."""
@@ -3058,7 +3096,7 @@ def induce(
     with InductionExecutor(max_concurrency) as pool:
         organisation = organise(gateway, view, notes, pool)
         proposed = organisation.roles
-        binding = bind_facets(gateway, view, organisation.facets, pool)
+        binding = bind_facets(gateway, view, organisation.facets, pool, facet_map)
         versions = version_families(gateway, view, proposed, pool)
         # A superseded feedback document (an earlier draft or a copy of a review) gives no
         # lessons: its latest version gives the current ones. Lesson extraction is queued
@@ -3095,6 +3133,7 @@ def induce(
         notes=notes_text(notes).text,
         catalog=guide_catalog(view, roles),
         facets=binding.facets,
+        mapped_facet=facet_map.facet.name if facet_map else None,
         glossary_terms=tuple(e.term for e in glossary.entries),
         deliverable_types=type_lines,
     )

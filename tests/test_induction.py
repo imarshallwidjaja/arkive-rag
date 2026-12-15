@@ -17,7 +17,7 @@ from PIL import Image
 from pydantic import BaseModel
 
 from arkive_rag import induction
-from arkive_rag.compiler import compile_corpus, encode_page_image
+from arkive_rag.compiler import MappedCorpus, compile_corpus, encode_page_image
 from arkive_rag.induction import (
     EVIDENCE_WINDOW_CHARS,
     FEEDBACK_BATCH_CHARS,
@@ -1218,6 +1218,70 @@ def test_path_bound_facets_cover_curator_notes_and_content_bound_facets_are_judg
     }
     judged = [evidence for operation, evidence, _ in gateway.judged if operation == "bind_facets"]
     assert len(judged) == 2 and not any("AGENTS.md" in evidence for evidence in judged)
+
+
+@pytest.mark.parametrize("name", ["project", "client", "stage"])
+def test_facet_map_supersedes_either_binding_or_appends_without_changing_other_facets(
+    tmp_path: Path, name: str
+) -> None:
+    original = FakeGateway()
+    root = tmp_path / "docs"
+    ordinary = compile_files(root, BATHYMETRY_CORPUS, original)
+    path = tmp_path / "map.json"
+    path.write_text(
+        json.dumps(
+            {
+                "name": name,
+                "description": "Curated groups",
+                "values": {"Later": "Second group", "Early": "First group"},
+                "assignments": {
+                    "p102-estuary-multibeam/estuary-proposal.md": "Early",
+                    "p101-harbour-lidar/harbour-memo.md": "Later",
+                },
+            }
+        )
+    )
+    gateway = FakeGateway()
+    corpus = compile_corpus(MappedCorpus.load(root, path), gateway, topic="t", title="T")
+
+    names = ["project", "client"] + (["stage"] if name == "stage" else [])
+    assert [f.name for f in corpus.facets] == names
+    facet = corpus.facets[names.index(name)]
+    assert (facet.description, facet.binding) == ("Curated groups", "content")
+    assert [(v.value, v.folders, v.aliases) for v in facet.values] == [
+        ("Early", (), ()),
+        ("Later", (), ()),
+    ]
+    expected = facets_by_doc(ordinary)
+    expected["p101-harbour-lidar/harbour-memo.md"][name] = ("Later",)
+    expected["p102-estuary-multibeam/estuary-proposal.md"][name] = ("Early",)
+    expected["p103-reef-sonar/AGENTS.md"].pop(name, None)
+    assert facets_by_doc(corpus) == expected
+    assert corpus.build_report == ordinary.build_report
+    for request in (OrganiseCorpus, CanonicaliseFacets, CanonicaliseTypes):
+        assert gateway.of_type(request) == original.of_type(request)
+    questions = [ps for op, _, ps in gateway.judged if op == "bind_facets"]
+    if name == "client":
+        assert not questions
+    else:
+        assert questions == [ps for op, _, ps in original.judged if op == "bind_facets"]
+
+
+def test_facet_map_checks_the_six_facet_limit_only_after_pruning() -> None:
+    view = view_of(("p1/a.md", reading(["A"])), ("p2/b.md", reading(["B"])))
+    facets = [PROJECT.model_copy(update={"name": f"f{i}"}) for i in range(6)]
+    mapped = induction.FacetMap(
+        content_facet("stage", facet_value("Early"), facet_value("Later")),
+        {"p1/a.md": "Early", "p2/b.md": "Later"},
+        "a" * 64,
+    )
+    with InductionExecutor(1) as pool:
+        with pytest.raises(ArkiveError, match=r"maximum 6.*f0, f1, f2, f3, f4, f5, stage"):
+            induction.bind_facets(FakeGateway(), view, facets, pool, mapped)
+        facets[-1] = content_facet("empty", facet_value("Absent"))
+        result = induction.bind_facets(FakeGateway(), view, facets, pool, mapped)
+    assert [f.name for f in result.facets] == ["f0", "f1", "f2", "f3", "f4", "stage"]
+    assert result.pruned_facets == ("empty",)
 
 
 def test_path_bound_values_also_answer_to_their_folder_paths(tmp_path: Path) -> None:
