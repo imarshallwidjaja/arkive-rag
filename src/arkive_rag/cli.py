@@ -8,6 +8,7 @@ import os
 import re
 from collections.abc import Iterator
 from contextlib import contextmanager
+from functools import partial
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -15,10 +16,12 @@ import typer
 
 from arkive_rag.compiler import ReaderRouting, ReducedPreset, compile_corpus
 from arkive_rag.llm import (
+    GO_MODEL,
     QUERY_DEADLINE_SECONDS,
     QUERY_REQUEST_TIMEOUT_SECONDS,
     TERRA_MODEL,
     BuildCache,
+    GoTranscriptionFallback,
     OpenAIGateway,
     ServiceTier,
     UsageMeter,
@@ -111,6 +114,14 @@ def build(
             help="Processing tier for generation. Flex waits longer and never retries as standard.",
         ),
     ] = "standard",
+    allow_go_transcription_fallback: Annotated[
+        bool,
+        typer.Option(
+            "--allow-go-transcription-fallback",
+            help="Send a refused page image, native text and context to OpenCode Go for paid"
+            " transcription. Requires OPENCODE_GO_API_KEY.",
+        ),
+    ] = False,
     max_cost: Annotated[
         float | None,
         typer.Option(
@@ -125,16 +136,25 @@ def build(
         raise typer.BadParameter("--max-cost must be a positive finite number of USD")
     meter = UsageMeter(max_cost)
     with _domain_errors():
+        go = (
+            GoTranscriptionFallback(os.environ.get("OPENCODE_GO_API_KEY"))
+            if allow_go_transcription_fallback
+            else None
+        )
         check_build_paths(corpus_dir, output, *([cache] if cache else []))
         build_cache = BuildCache(cache) if cache else None
         try:
-            gateway = OpenAIGateway(cache=build_cache, meter=meter, service_tier=service_tier)
+            make_gateway = partial(
+                OpenAIGateway,
+                cache=build_cache,
+                meter=meter,
+                service_tier=service_tier,
+                go_transcription=go,
+            )
+            gateway = make_gateway()
             readers = None
             if routing != "quality":
-                reader = OpenAIGateway(
-                    model=TERRA_MODEL, cache=build_cache, meter=meter, service_tier=service_tier
-                )
-                readers = ReaderRouting(routing, reader)
+                readers = ReaderRouting(routing, make_gateway(model=TERRA_MODEL))
             corpus = compile_corpus(
                 corpus_dir,
                 gateway,
@@ -149,6 +169,11 @@ def build(
                 build_cache.close()
             # Printed on failure too: a stopped build has still spent what it spent.
             typer.echo(meter.summary_line())
+            if go:
+                typer.echo(
+                    f"  OpenCode Go transcription fallback enabled ({GO_MODEL}):"
+                    f" uses={go.uses}, cache hits={go.cache_hits}"
+                )
             for row in meter.rows():
                 cost = "unpriced" if row.estimated_usd is None else f"${row.estimated_usd:.6f}"
                 typer.echo(

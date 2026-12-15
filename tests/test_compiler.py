@@ -69,7 +69,7 @@ from arkive_rag.compiler import (
     wrap_text,
 )
 from arkive_rag.induction import OrganiseCorpus, WriteGuide, binding_evidence
-from arkive_rag.llm import BuildCache
+from arkive_rag.llm import BuildCache, GoTranscriptionFallback
 from arkive_rag.models import (
     MAX_HEADING_CONTEXT_CHARS,
     MAX_RENDER_SIDE_PX,
@@ -116,6 +116,9 @@ from tests.support import (
     StructureElement,
     StyledRun,
     TaggedRun,
+    go_body,
+    mock_go,
+    refusal_body,
     sec,
     structured_body,
     write_docx,
@@ -640,6 +643,34 @@ def test_fidelity_retry_at_high_effort_names_and_recovers_missing_numbers() -> N
         ("low", 0.95, 1.0),
         ("high", 0.85, 0.85),
     ]
+
+
+def test_go_transcript_must_pass_fidelity_and_retry_starts_with_openai(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    native = "Depth 330.9 mm"
+    requests = mock_go(monkeypatch, go_body("Depth"))
+    api = ScriptedOpenAI()
+    faithful = parse_markdown_blocks(native)
+    api.script(
+        "/responses",
+        refusal_body() | {"service_tier": "default"},
+        structured_body(faithful) | {"service_tier": "default"},
+    )
+    result = transcribe_with_fidelity(
+        api.gateway(go_transcription=GoTranscriptionFallback("go"), service_tier="standard"),
+        rel_path="memo.pdf",
+        page_number=1,
+        native_text=native,
+        body_text=native,
+        webp_bytes=b"RIFF....WEBP",
+        prev_context=None,
+        native_evidence=None,
+    )
+    assert result == faithful and len(requests) == 1
+    first, retry = api.requests("/responses")
+    assert [r["reasoning"]["effort"] for r in (first, retry)] == ["low", "high"]
+    assert "dropped these values" in retry["input"][0]["content"][0]["text"]
 
 
 def test_fidelity_gate_accepts_the_first_attempt_at_its_own_threshold() -> None:

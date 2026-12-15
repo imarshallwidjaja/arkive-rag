@@ -20,6 +20,7 @@ import os
 import sqlite3
 import threading
 import time
+import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -52,9 +53,16 @@ from openai.types.decision import (
 )
 from openai.types.responses import Response, ResponseInputParam
 from openai.types.shared import Reasoning
-from pydantic import BaseModel, Field, TypeAdapter, ValidationError
+from pydantic import AliasPath, BaseModel, Field, NonNegativeInt, TypeAdapter, ValidationError
 
-from arkive_rag.models import InvalidFilterError, NotFoundError, ProviderError, RenderedSource
+from arkive_rag import __version__
+from arkive_rag.models import (
+    InvalidFilterError,
+    NotFoundError,
+    PageExtraction,
+    ProviderError,
+    RenderedSource,
+)
 
 Effort = Literal["low", "medium", "high"]
 ServiceTier = Literal["standard", "flex"]
@@ -64,6 +72,11 @@ TOOL_INPUT_ERRORS = (NotFoundError, InvalidFilterError, ValueError, KeyError)
 
 DEFAULT_MODEL = "gpt-6.1-sol"
 TERRA_MODEL = "gpt-6.1-terra"
+GO_MODEL = "deepseek-v4.1-flash"
+GO_API = "https://opencode.ai/inference/go/openai/v1"
+GO_PAGE_INSTRUCTION = (
+    "\nKeep only literal page text in blocks. Put all generated descriptions in visuals."
+)
 DECISION_MODEL = "gpt-6-luna"
 DEFAULT_EMBEDDING_MODEL = "text-embedding-3-large"
 DEFAULT_EMBEDDING_DIMENSIONS = 1536
@@ -240,7 +253,7 @@ class LanguageGateway(Protocol):
     @property
     def embedding_dimensions(self) -> int: ...
 
-    def describe(self) -> dict[str, str]: ...
+    def describe(self) -> Mapping[str, object]: ...
 
     def run[T: BaseModel](self, request: StructuredRequest[T]) -> T: ...
 
@@ -296,32 +309,40 @@ class BuildCache:
     def get(self, cache_key: str) -> str | None:
         try:
             with self._lock:
-                row = self._db.execute(
-                    "SELECT response_json FROM llm_cache WHERE cache_key = ?", (cache_key,)
-                ).fetchone()
+                return self._read_entry(cache_key, str)
         except sqlite3.Error as exc:
             raise ProviderError(f"build cache read failed: {exc}") from exc
-        return None if row is None else str(row[0])
 
-    def store[R](self, cache_key: str, response_json: str, decode: Callable[[str], R | None]) -> R:
+    def _read_entry[R](self, cache_key: str, decode: Callable[[str], R | None]) -> R | None:
+        row = self._db.execute(
+            "SELECT response_json FROM llm_cache WHERE cache_key = ?", (cache_key,)
+        ).fetchone()
+        return None if row is None else decode(str(row[0]))
+
+    def store[R](
+        self,
+        cache_key: str,
+        response_json: str,
+        decode: Callable[[str], R | None],
+        *,
+        alternate: tuple[str, Callable[[str], R | None]] | None = None,
+    ) -> R:
         """Store `response_json` unless a valid entry exists, and return the stored entry decoded.
 
         The first valid entry for a key is canonical: when two build threads miss the same key
         concurrently, the later writer gets the earlier writer's value, so this build and the
-        next one see the same response. An entry `decode` rejects is replaced.
+        next one see the same response. An entry `decode` rejects is replaced. When two
+        providers can answer the same request, check the other key in this transaction too.
         """
-        existing: R | None = None
         try:
             with self._lock:
                 # One write transaction from the read to the write, so the rule also holds
                 # between processes and other `BuildCache` instances on this file.
                 self._db.execute("BEGIN IMMEDIATE")
                 try:
-                    row = self._db.execute(
-                        "SELECT response_json FROM llm_cache WHERE cache_key = ?", (cache_key,)
-                    ).fetchone()
-                    if row is not None:
-                        existing = decode(str(row[0]))
+                    existing = self._read_entry(cache_key, decode)
+                    if existing is None and alternate is not None:
+                        existing = self._read_entry(*alternate)
                     if existing is None:
                         self._db.execute(
                             "INSERT OR REPLACE INTO llm_cache VALUES (?, ?, ?)",
@@ -446,16 +467,19 @@ class BuildCache:
 class UsageRow:
     operation: str
     model: str
-    service_tier: MeteredTier
+    service_tier: Literal[MeteredTier, "go"]
     calls: int = 0
     input_tokens: int = 0
     cached_input_tokens: int = 0
     output_tokens: int = 0
     cache_write_30m_tokens: int = 0
     cache_write_12h_tokens: int = 0
+    list_cost_usd: float | None = None
 
     @property
     def estimated_usd(self) -> float | None:
+        if self.list_cost_usd is not None:
+            return self.list_cost_usd
         price = PRICES.get(self.model)
         if price is None or self.service_tier == "unknown":
             return None
@@ -487,7 +511,7 @@ class UsageMeter:
             raise ValueError(f"spend limit must be positive, got {max_cost_usd}")
         self.max_cost_usd = max_cost_usd
         self._lock = threading.Lock()
-        self._rows: dict[tuple[str, str, MeteredTier], UsageRow] = {}
+        self._rows: dict[tuple[str, str, Literal[MeteredTier, "go"]], UsageRow] = {}
 
     def require_priced(self, models: Sequence[str]) -> None:
         """A spend limit is only enforceable when every model it covers has a price."""
@@ -523,6 +547,21 @@ class UsageMeter:
                 cache_write_12h_tokens=row.cache_write_12h_tokens + cache_write_12h_tokens,
             )
 
+    def record_go(self, usage: _GoUsage) -> None:
+        """Use Go's reported price, including any multipliers, even within the allowance."""
+        key: tuple[str, str, Literal["go"]] = ("transcribe_page", GO_MODEL, "go")
+        with self._lock:
+            row = self._rows.get(key) or UsageRow(*key, list_cost_usd=0.0)
+            assert row.list_cost_usd is not None
+            self._rows[key] = replace(
+                row,
+                calls=row.calls + 1,
+                input_tokens=row.input_tokens + usage.prompt_tokens,
+                cached_input_tokens=row.cached_input_tokens + usage.cached_tokens,
+                output_tokens=row.output_tokens + usage.completion_tokens,
+                list_cost_usd=row.list_cost_usd + usage.list_cost,
+            )
+
     def rows(self) -> list[UsageRow]:
         with self._lock:
             return [self._rows[key] for key in sorted(self._rows)]
@@ -550,7 +589,9 @@ class UsageMeter:
             "cached_input_tokens": sum(r.cached_input_tokens for r in rows),
             "output_tokens": sum(r.output_tokens for r in rows),
             "estimated_cost_usd": round(sum(r.estimated_usd or 0.0 for r in rows), 6),
-            "unpriced_models": sorted({r.model for r in rows if r.model not in PRICES}),
+            "unpriced_models": sorted(
+                {r.model for r in rows if r.model not in PRICES and r.list_cost_usd is None}
+            ),
             "unpriced_tier_calls": sum(r.calls for r in rows if r.service_tier == "unknown"),
             "max_cost_usd": self.max_cost_usd,
             "rows": [vars(r) | {"estimated_usd": r.estimated_usd} for r in rows],
@@ -849,6 +890,184 @@ def _canonical_tools(tools: Sequence[Tool]) -> list[Tool]:
     return ordered
 
 
+# Build-only fallback for refused page transcriptions.
+
+
+def _refused(body: dict[str, Any]) -> bool:
+    """Only an explicit filter stop or a completed refusal without any other answer."""
+    if body.get("error") is not None:
+        return False
+    match body:
+        case {"status": "incomplete", "incomplete_details": {"reason": "content_filter"}}:
+            return True
+        case {
+            "status": "completed",
+            "output": [
+                *reasoning,
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [{"type": "refusal", "refusal": str() as refusal}],
+                },
+            ],
+        }:
+            return (
+                body.get("incomplete_details") is None
+                and bool(refusal.strip())
+                and all(isinstance(r, dict) and r.get("type") == "reasoning" for r in reasoning)
+            )
+    return False
+
+
+class _GoClient(openai.OpenAI):
+    @property
+    def default_headers(self) -> dict[str, str | openai.Omit]:
+        # The SDK otherwise forwards OPENAI_CUSTOM_HEADERS, organization and project.
+        # Authorization comes separately from the SDK's explicit bearer key.
+        return {
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+            "User-Agent": f"arkive-rag/{__version__}",
+        }
+
+
+class _GoUsage(BaseModel, strict=True):
+    prompt_tokens: NonNegativeInt
+    completion_tokens: NonNegativeInt
+    total_tokens: NonNegativeInt
+    cached_tokens: NonNegativeInt = Field(
+        default=0, validation_alias=AliasPath("prompt_tokens_details", "cached_tokens")
+    )
+    list_cost: float = Field(
+        ge=0, allow_inf_nan=False, validation_alias=AliasPath("opencode", "list_cost")
+    )
+
+
+class _GoPage(BaseModel, extra="forbid"):
+    request_key: str
+    provider: Literal["opencode-go"]
+    model: str
+    page: PageExtraction
+
+    @staticmethod
+    def key(request_key: str) -> str:
+        return BuildCache.key("opencode-go/page/1", GO_MODEL, GO_PAGE_INSTRUCTION, request_key)
+
+    @classmethod
+    def decode(cls, request_key: str, entry: str) -> _GoPage | None:
+        page = _decode_model(cls, entry)
+        if page is None or page.request_key != request_key or page.model != GO_MODEL:
+            return None
+        return page
+
+
+class GoTranscriptionFallback:
+    """One build's opt-in, shared by both readers. Only resolved Go answers count as uses."""
+
+    def __init__(self, api_key: str | None) -> None:
+        key = (api_key or "").strip()
+        if (
+            not key
+            or key.startswith(("op://", "$", "{"))
+            or not key.isascii()
+            or not key.isprintable()
+            or " " in key
+        ):
+            raise ProviderError(
+                "--allow-go-transcription-fallback needs a resolved OPENCODE_GO_API_KEY"
+            )
+        self._key = key
+        self._session = uuid.uuid4().hex
+        self._lock = threading.Lock()
+        self.uses = 0
+        self.cache_hits = 0
+
+    def accept(self, result: PageExtraction | _GoPage, *, cached: bool) -> PageExtraction:
+        if isinstance(result, PageExtraction):
+            return result
+        with self._lock:
+            self.uses += 1
+            self.cache_hits += int(cached)
+        return result.page
+
+    def transcribe(
+        self, meter: UsageMeter, instructions: str, text: str, image_url: str
+    ) -> PageExtraction:
+        with _GoClient(
+            api_key=self._key,
+            base_url=GO_API,
+            max_retries=0,
+            timeout=300,
+            http_client=openai.DefaultHttpxClient(follow_redirects=False, trust_env=False),
+        ) as client:
+            meter.check_budget()
+            try:
+                raw = client.chat.completions.with_raw_response.create(
+                    model=GO_MODEL,
+                    max_tokens=8192,
+                    extra_headers={"x-opencode-session": self._session},
+                    extra_body={"thinking": {"type": "disabled"}},
+                    messages=[
+                        {"role": "system", "content": instructions + GO_PAGE_INSTRUCTION},
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "text", "text": text},
+                                {
+                                    "type": "image_url",
+                                    "image_url": {"url": image_url, "detail": "high"},
+                                },
+                            ],
+                        },
+                    ],
+                    response_format={
+                        "type": "json_schema",
+                        "json_schema": {
+                            "name": PageExtraction.__name__,
+                            "strict": True,
+                            "schema": PageExtraction.model_json_schema(),
+                        },
+                    },
+                )
+            except openai.APIStatusError as exc:
+                raise ProviderError(
+                    f"OpenCode Go transcription failed: HTTP {exc.status_code}"
+                ) from None
+            except openai.OpenAIError:
+                raise ProviderError("OpenCode Go transcription request failed") from None
+        return _go_response(raw.text, meter)
+
+
+def _go_response(text: str, meter: UsageMeter) -> PageExtraction:
+    """Account for even a truncated or refused answer before validating its contents."""
+    try:
+        body = json.loads(text)
+        usage = _GoUsage.model_validate(body.get("usage") if isinstance(body, dict) else None)
+    except ValueError:
+        raise ProviderError("OpenCode Go returned malformed usage; call unmetered") from None
+    if (
+        usage.total_tokens != usage.prompt_tokens + usage.completion_tokens
+        or usage.cached_tokens > usage.prompt_tokens
+    ):
+        raise ProviderError("OpenCode Go returned inconsistent usage; call unmetered")
+    meter.record_go(usage)
+    match body.get("choices"):
+        case [{"finish_reason": "stop", "message": dict() as message}] if (
+            body.get("model") == GO_MODEL
+            and body.get("error") is None
+            and message.get("role") == "assistant"
+            and isinstance(content := message.get("content"), str)
+            and message.get("refusal") is None
+            and not message.get("tool_calls")
+        ):
+            try:
+                return PageExtraction.model_validate_json(content, strict=True)
+            except ValidationError:
+                raise ProviderError("OpenCode Go returned invalid page output") from None
+    raise ProviderError("OpenCode Go refused or returned an incomplete or malformed response")
+
+
 # The gateway.
 
 
@@ -872,6 +1091,7 @@ class OpenAIGateway:
         embedding_dimensions: int = DEFAULT_EMBEDDING_DIMENSIONS,
         cache: BuildCache | None = None,
         meter: UsageMeter | None = None,
+        go_transcription: GoTranscriptionFallback | None = None,
         trace: bool = False,
         client: openai.OpenAI | None = None,
         async_client_factory: Callable[[], openai.AsyncOpenAI] | None = None,
@@ -907,6 +1127,7 @@ class OpenAIGateway:
         self._embedding_model = embedding_model
         self._embedding_dimensions = embedding_dimensions
         self._cache = cache
+        self._go_transcription = go_transcription
         self._request_timeout = request_timeout
         self._operation_deadline = operation_deadline
         self._retry_delays = tuple(retry_delays)
@@ -919,14 +1140,22 @@ class OpenAIGateway:
     def embedding_dimensions(self) -> int:
         return self._embedding_dimensions
 
-    def describe(self) -> dict[str, str]:
-        return {
+    def describe(self) -> dict[str, object]:
+        settings: dict[str, object] = {
             "model": self._model,
             **({"service_tier": self._service_tier} if self._service_tier else {}),
             "decision_model": self._decision_model,
             "embedding_model": self._embedding_model,
             "embedding_dimensions": str(self._embedding_dimensions),
         }
+        go = self._go_transcription
+        if self._service_tier or go:
+            settings["go_transcription_fallback"] = {
+                "enabled": go is not None,
+                "model": GO_MODEL,
+                "uses": go.uses if go else 0,
+            }
+        return settings
 
     # Structured calls.
 
@@ -936,6 +1165,7 @@ class OpenAIGateway:
         instructions, text, image = request.instructions, request.text(), request.image_webp
         content: list[dict[str, Any]] = [{"type": "input_text", "text": text}]
         image_hash = ""
+        image_url = None
         if image is not None:
             image_url = "data:image/webp;base64," + base64.b64encode(image).decode()
             content.append({"type": "input_image", "image_url": image_url, "detail": "high"})
@@ -947,6 +1177,15 @@ class OpenAIGateway:
         cached = self._cached_model(cache_key, schema)
         if cached is not None:
             return cached
+        go = (
+            self._go_transcription
+            if operation == "transcribe_page" and image and schema is PageExtraction
+            else None
+        )
+        if go and self._cache:
+            entry = self._cache.get(_GoPage.key(cache_key))
+            if entry is not None and (page := _GoPage.decode(cache_key, entry)) is not None:
+                return cast(T, go.accept(page, cached=True))
         label = f"{operation} on {self._model}"
         # Evaluation gateways leave the project's service tier alone.
         tier = self._service_tier
@@ -987,7 +1226,19 @@ class OpenAIGateway:
                 )
             if tier is not None and charged != tier:
                 raise ProviderError(f"{label} requested {tier}, served at {charged}")
-            reason = (body.get("incomplete_details") or {}).get("reason")
+            if go and _refused(body):
+                assert image_url is not None
+                fallback = _GoPage(
+                    provider="opencode-go",
+                    model=GO_MODEL,
+                    request_key=cache_key,
+                    page=go.transcribe(self.meter, instructions, text, image_url),
+                )
+                return cast(T, self._store_page(go, cache_key, fallback))
+            details = body.get("incomplete_details")
+            if details is not None and not isinstance(details, dict):
+                raise ProviderError(f"{label} returned malformed incomplete details")
+            reason = details.get("reason") if details else None
             if body.get("status") == "incomplete" and reason == "max_output_tokens":
                 max_tokens *= 2
                 continue
@@ -999,8 +1250,24 @@ class OpenAIGateway:
                 raise ProviderError(f"{label} returned invalid output: {exc}") from exc
             if parsed is None:
                 raise ProviderError(f"{label} returned no parsed output")
+            if go and isinstance(parsed, PageExtraction):
+                return cast(T, self._store_page(go, cache_key, parsed))
             return self._store_model(cache_key, parsed)
         raise ProviderError(f"{label} exceeded {max_tokens // 2} output tokens")
+
+    def _store_page(
+        self, go: GoTranscriptionFallback, key: str, result: PageExtraction | _GoPage
+    ) -> PageExtraction:
+        if self._cache:
+            primary = (key, partial(_decode_model, PageExtraction))
+            fallback = (_GoPage.key(key), partial(_GoPage.decode, key))
+            (target, decode), other = (
+                (fallback, primary) if isinstance(result, _GoPage) else (primary, fallback)
+            )
+            winner = self._cache.store(target, result.model_dump_json(), decode, alternate=other)
+            assert isinstance(winner, PageExtraction | _GoPage)
+            result = winner
+        return go.accept(result, cached=False)
 
     # Decisions.
 

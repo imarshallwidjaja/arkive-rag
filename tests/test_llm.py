@@ -23,6 +23,7 @@ from PIL import Image, ImageFile, WebPImagePlugin
 from pydantic import BaseModel
 
 from arkive_rag import llm
+from arkive_rag.compiler import ObserveSections, PageTranscription, parse_markdown_blocks
 from arkive_rag.llm import (
     DECISION_MODEL,
     DEFAULT_MODEL,
@@ -31,6 +32,7 @@ from arkive_rag.llm import (
     BudgetExceededError,
     BuildCache,
     Effort,
+    GoTranscriptionFallback,
     OpenAIGateway,
     ServiceTier,
     Tool,
@@ -44,6 +46,7 @@ from arkive_rag.llm import (
 from arkive_rag.models import (
     MAX_RENDER_SIDE_PX,
     NotFoundError,
+    PageExtraction,
     ProviderError,
     RenderedSource,
     SnapshotIntegrityError,
@@ -54,7 +57,10 @@ from tests.support import (
     ScriptedOpenAI,
     decision_body,
     function_call,
+    go_body,
     message,
+    mock_go,
+    refusal_body,
     response_body,
     structured_body,
     usage,
@@ -346,6 +352,166 @@ def test_other_incomplete_status_or_bad_output_raises_without_retry() -> None:
     with pytest.raises(ProviderError, match="malformed usage"):
         gateway.run(Probe())
     assert len(api.requests("/responses")) == 4
+
+
+PAGE = PageTranscription("Native text", b"RIFF-page", "Previous page tail", "low")
+FILTERED = response_body([], "incomplete", "content_filter") | {"service_tier": "default"}
+
+
+def test_go_transcribes_refused_pages_with_isolated_credentials(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    api = ScriptedOpenAI()
+    refusal = refusal_body()
+    refusal["output"].insert(0, {"type": "reasoning", "summary": []})
+    flex = {"service_tier": "flex"}
+    api.script("/responses", FILTERED | flex, refusal | flex)
+    requests = mock_go(monkeypatch, go_body(), go_body("Recovered 123"))
+    monkeypatch.setenv("OPENAI_API_KEY", "primary-secret")
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://elsewhere.test")
+    monkeypatch.setenv("OPENAI_PROJECT_ID", "primary-project")
+    monkeypatch.setenv("OPENAI_ORG_ID", "primary-org")
+    monkeypatch.setenv("OPENAI_CUSTOM_HEADERS", "Authorization: Bearer primary\nX-App-Key: private")
+    gateway = api.gateway(
+        service_tier="flex",
+        go_transcription=GoTranscriptionFallback("go-secret"),
+        meter=UsageMeter(0.002),
+    )
+    assert gateway.run(PAGE).blocks[0].markdown == "Original caption"
+    retry = replace(PAGE, effort="high", missing_values=("123",))
+    assert gateway.run(retry).blocks[0].markdown == "Recovered 123"
+    assert len(requests) == api.request_count == 2
+    assert len({r.headers["x-opencode-session"] for r in requests}) == 1
+    for request, original in zip(requests, api.requests("/responses"), strict=True):
+        assert str(request.url) == "https://opencode.ai/inference/go/openai/v1/chat/completions"
+        assert request.headers["authorization"] == "Bearer go-secret"
+        assert request.headers["user-agent"].startswith("arkive-rag/")
+        assert not {"openai-project", "openai-organization", "x-app-key"} & set(request.headers)
+        body = json.loads(request.content)
+        assert body["model"] == "deepseek-v4.1-flash"
+        assert body["max_tokens"] == 8192 and body["thinking"] == {"type": "disabled"}
+        assert "reasoning_effort" not in body and "service_tier" not in body
+        fmt = body["response_format"]["json_schema"]
+        assert fmt["schema"] == original["text"]["format"]["schema"] and fmt["strict"] is True
+        instructions, user = body["messages"]
+        assert instructions["content"].startswith(original["instructions"])
+        assert "descriptions in visuals" in instructions["content"]
+        text, image = original["input"][0]["content"]
+        assert user["content"] == [
+            {"type": "text", "text": text["text"]},
+            {"type": "image_url", "image_url": {"detail": "high", "url": image["image_url"]}},
+        ]
+    summary = gateway.meter.summary()
+    assert summary["unpriced_models"] == [] and summary["calls"] == 4
+    assert summary["input_tokens"] == 2 * (1087 + 100)
+    assert gateway.meter.estimated_cost_usd == pytest.approx(2 * (0.00101085 + 0.00015))
+    with pytest.raises(BudgetExceededError):
+        gateway.run(Probe())
+    assert api.request_count == 2
+
+
+def test_go_never_receives_other_failures_or_operations(monkeypatch: pytest.MonkeyPatch) -> None:
+    api = ScriptedOpenAI()
+    requests = mock_go(monkeypatch, go_body())
+    gateway = api.gateway(go_transcription=GoTranscriptionFallback("go"), service_tier="standard")
+    mixed = refusal_body()
+    mixed["output"].append(message("invalid"))
+    truncated = response_body([], "incomplete", "max_output_tokens")
+    for outcome in [
+        response_body([], "incomplete", "other"),
+        response_body([], "failed", "content_filter"),
+        response_body([]),
+        response_body([message("refusal")]),
+        refusal_body("  "),
+        mixed,
+        FILTERED | {"usage": {}},
+        refusal_body() | {"usage": usage() | {"total_tokens": 120}},
+        refusal_body() | {"service_tier": "flex"},
+        FILTERED | {"service_tier": "auto"},
+    ]:
+        api.script("/responses", {"service_tier": "default"} | outcome)
+        with pytest.raises(ProviderError):
+            gateway.run(PAGE)
+    for status, attempts in [(401, 1), (429, 5)]:
+        api.script("/responses", *[httpx2.Response(status, json=FILTERED)] * attempts)
+        with pytest.raises(ProviderError):
+            gateway.run(PAGE)
+    api.script("/responses", *[truncated | {"service_tier": "default"}] * 2)
+    with pytest.raises(ProviderError, match="exceeded"):
+        gateway.run(PAGE)
+    others: list[llm.StructuredRequest[BaseModel]] = [
+        ObserveSections(()),
+        replace(PAGE, image_webp=b""),
+        Probe(image_webp=b"page"),
+    ]
+    for other in others:
+        api.script("/responses", refusal_body() | {"service_tier": "default"})
+        with pytest.raises(ProviderError):
+            gateway.run(other)
+    with monkeypatch.context() as patch:
+        patch.setattr(Probe, "operation", "transcribe_page")
+        patch.setattr(PageTranscription, "operation", "other")
+        api.script("/responses", FILTERED, FILTERED)
+        with pytest.raises(ProviderError):
+            gateway.run(Probe(image_webp=b"page"))
+        with pytest.raises(ProviderError):
+            gateway.run(PAGE)
+    empty = PageExtraction(blocks=[], visuals=[])
+    api.script("/responses", structured_body(empty) | {"service_tier": "default"})
+    assert gateway.run(PAGE) == empty
+    assert not requests
+
+
+def test_go_budget_is_checked_again_after_the_refusal(monkeypatch: pytest.MonkeyPatch) -> None:
+    api = ScriptedOpenAI()
+    api.script("/responses", FILTERED)
+    requests = mock_go(monkeypatch, go_body())
+    gateway = api.gateway(
+        service_tier="standard",
+        go_transcription=GoTranscriptionFallback("go"),
+        meter=UsageMeter(0.0003),
+    )
+    with pytest.raises(BudgetExceededError):
+        gateway.run(PAGE)
+    assert not requests and gateway.meter.estimated_cost_usd == 0.0003
+
+
+def test_go_reports_failures_without_leaks_retries_or_caching(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    api = ScriptedOpenAI()
+    secret = "sensitive-input"
+    refused, invalid, truncated = go_body(), go_body(), go_body()
+    refused["choices"][0]["message"]["refusal"] = secret
+    invalid["choices"][0]["message"]["content"] = json.dumps({"blocks": secret})
+    truncated["choices"][0]["finish_reason"] = "length"
+    responses: list[dict[str, Any] | httpx2.Response] = [
+        httpx2.Response(307, headers={"location": "https://elsewhere.test"}),
+        httpx2.Response(429, json={"message": secret}),
+        refused,
+        invalid,
+        truncated,
+        go_body() | {"model": "other"},
+    ]
+    for cost in (None, -1, True, "0.01", float("inf")):
+        bad = go_body()
+        bad["usage"]["opencode"]["list_cost"] = cost
+        responses.append(httpx2.Response(200, text=json.dumps(bad)))
+    inconsistent = go_body()
+    inconsistent["usage"]["total_tokens"] = 0
+    responses.append(inconsistent)
+    requests = mock_go(monkeypatch, *responses)
+    api.script("/responses", *[FILTERED] * len(responses))
+    with BuildCache(tmp_path / "cache.db") as cache:
+        gateway = api.gateway(
+            cache=cache, service_tier="standard", go_transcription=GoTranscriptionFallback(secret)
+        )
+        for count in range(1, len(responses) + 1):
+            with pytest.raises(ProviderError, match="OpenCode Go") as err:
+                gateway.run(PAGE)
+            assert secret not in str(err.value)
+            assert api.request_count == len(requests) == count
+    assert gateway.meter.summary()["calls"] == len(responses) + 4
 
 
 def test_retries_honour_retry_after_and_share_one_deadline() -> None:
@@ -976,6 +1142,64 @@ def test_disagreeing_usage_totals_cannot_hide_missing_input() -> None:
 
 
 # Build cache.
+
+
+def test_go_cache_rejects_wrong_provenance_and_reuses_existing_openai_answers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    api = ScriptedOpenAI()
+    requests = mock_go(monkeypatch, go_body(), go_body("Fresh"))
+    ordinary = replace(PAGE, image_webp=b"other")
+    original = parse_markdown_blocks("OpenAI")
+    api.script("/responses", structured_body(original), FILTERED, FILTERED)
+    path = tmp_path / "cache.db"
+    with BuildCache(path) as cache:
+        assert api.gateway(cache=cache).run(ordinary) == original
+        gateway = api.gateway(
+            cache=cache, service_tier="standard", go_transcription=GoTranscriptionFallback("go")
+        )
+        assert gateway.run(ordinary) == original and api.request_count == 1
+        assert gateway.run(PAGE).blocks[0].markdown == "Original caption"
+        with sqlite3.connect(path) as db:
+            assert db.execute("SELECT count(*) FROM llm_cache").fetchone() == (2,)
+            db.execute(
+                "UPDATE llm_cache SET response_json=json_set(response_json, '$.model','other')"
+                " WHERE json_extract(response_json,'$.provider')='opencode-go'"
+            )
+        db.close()
+        assert gateway.run(PAGE).blocks[0].markdown == "Fresh"
+        assert len(requests) == 2
+
+
+@pytest.mark.parametrize("go_first", [False, True])
+def test_go_and_openai_racing_for_one_request_return_the_first_valid_answer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, go_first: bool
+) -> None:
+    api = ScriptedOpenAI()
+    requests = mock_go(monkeypatch, go_body())
+    answers = [FILTERED, structured_body(parse_markdown_blocks("OpenAI"))]
+    if not go_first:
+        answers.reverse()
+    api.script("/responses", *(answer | {"service_tier": "default"} for answer in answers))
+    handle = api._handle
+    started = False
+    winner: list[PageExtraction] = []
+
+    def overtake(request: httpx2.Request) -> httpx2.Response:
+        nonlocal started
+        if not started:
+            started = True
+            winner.append(gateway.run(PAGE))
+        return handle(request)
+
+    monkeypatch.setattr(api, "_handle", overtake)
+    with BuildCache(tmp_path / "cache.db") as cache:
+        gateway = api.gateway(
+            cache=cache, service_tier="standard", go_transcription=GoTranscriptionFallback("go")
+        )
+        assert gateway.run(PAGE) == winner[0] == gateway.run(PAGE)
+        assert winner[0].blocks[0].markdown == ("Original caption" if go_first else "OpenAI")
+        assert len(requests) == 1 and api.request_count == 2
 
 
 def test_cache_hits_make_no_requests_and_every_key_input_is_a_miss(tmp_path: Path) -> None:

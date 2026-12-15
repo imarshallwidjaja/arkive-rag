@@ -88,8 +88,12 @@ from tests.support import (
     FakeGateway,
     ScriptedOpenAI,
     compile_snapshot,
+    go_body,
+    mock_go,
+    refusal_body,
     structured_body,
     usage,
+    write_pdf,
 )
 
 CHART_MEMO = document_id("p101-harbour-lidar/harbour-chart-memo.pdf")
@@ -962,6 +966,7 @@ def test_cli_build_routing_precedence_metadata_and_cache_reuse(
 
     quality = build("defaults")
     assert (quality["routing"], quality["service_tier"]) == ("quality", "standard")
+    assert quality["go_transcription_fallback"]["enabled"] is False
     assert quality["reader_model_overrides"] == {}
     assert quality["rendering"]["single_raster_pdf"] == "embedded_resolution"
     assert {b["model"] for b in api.requests("/responses")} == {"gpt-6.1-sol"}
@@ -989,6 +994,67 @@ def test_cli_build_routing_precedence_metadata_and_cache_reuse(
     explicit = build("explicit", "--routing", "quality", "--service-tier", "flex")
     assert (explicit["routing"], explicit["service_tier"]) == ("quality", "flex")
     assert api.request_count == initial_calls + 1
+
+
+@pytest.mark.parametrize(
+    "key", [None, "  ", "op://vault/item/secret", "${MISSING}", "invalid\u200bkey", "bad\x07key"]
+)
+def test_cli_go_requires_a_resolved_key_before_work(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, key: str | None
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    for name in ("OPENAI_API_KEY", "OPENCODE_GO_API_KEY", "ARKIVE_ROUTING", "ARKIVE_SERVICE_TIER"):
+        monkeypatch.delenv(name, raising=False)
+    if key is not None:
+        monkeypatch.setenv("OPENCODE_GO_API_KEY", key)
+    (tmp_path / "corpus").mkdir()
+    args = ["build", "corpus", "-o", "out.db", "--cache", "cache.db"]
+    result = CliRunner().invoke(app, [*args, "--allow-go-transcription-fallback"])
+    assert not (tmp_path / "cache.db").exists()
+    assert result.exit_code == 1 and "OPENCODE_GO_API_KEY" in result.output
+
+
+@pytest.mark.parametrize("routing", ["quality", "balanced", "economy"])
+def test_cli_go_is_opt_in_and_reports_effective_use_on_a_warm_build(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, routing: str
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("ARKIVE_SERVICE_TIER", raising=False)
+    monkeypatch.setenv("OPENCODE_GO_API_KEY", "go-secret")
+    corpus = tmp_path / "corpus"
+    corpus.mkdir()
+    write_pdf(corpus / "cover.pdf", [[]])
+    requests = mock_go(monkeypatch, go_body())
+    api = ScriptedOpenAI()
+    default = api._default
+
+    def serve(path: str, body: dict[str, Any]) -> dict[str, Any]:
+        if path == "/responses" and body["text"]["format"]["name"] == "PageExtraction":
+            return refusal_body() | {"service_tier": "default"}
+        return default(path, body) | {"service_tier": "default"}
+
+    monkeypatch.setattr(api, "_default", serve)
+    monkeypatch.setattr(cli, "OpenAIGateway", api.gateway)
+    runner = CliRunner()
+    args = ["build", "corpus", "-o", "out.db", "--cache", "cache.db", "--routing", routing]
+    for hits in (0, 1):
+        before = api.request_count
+        result = runner.invoke(app, [*args, "--allow-go-transcription-fallback"])
+        assert result.exit_code == 0, result.output
+        assert f"uses=1, cache hits={hits}" in result.output and "go-secret" not in result.output
+        if hits:
+            assert api.request_count == before and "usage: 0 provider calls" in result.output
+        else:
+            assert "transcribe_page deepseek-v4.1-flash go: calls=1 $0.001011" in result.output
+        with TopicSnapshot.open(tmp_path / "out.db") as snap:
+            assert snap.build_settings["go_transcription_fallback"] == {
+                "enabled": True,
+                "model": "deepseek-v4.1-flash",
+                "uses": 1,
+            }
+    before = api.request_count
+    assert runner.invoke(app, args).exit_code == 1
+    assert api.request_count == before + 1 and len(requests) == 1
 
 
 @pytest.mark.parametrize("key", ["ARKIVE_ROUTING", "ARKIVE_SERVICE_TIER"])

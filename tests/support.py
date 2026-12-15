@@ -10,6 +10,7 @@ import zipfile
 import zlib
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any, cast
 from xml.sax.saxutils import escape
@@ -17,6 +18,7 @@ from xml.sax.saxutils import escape
 import httpx2
 import numpy as np
 import openai
+import pytest
 from numpy.typing import NDArray
 from pydantic import BaseModel
 
@@ -502,6 +504,59 @@ def refusal_body(text: str = "I can't help with that.") -> dict[str, Any]:
     """A completed response whose message refuses instead of giving structured output."""
     refusal = message("") | {"content": [{"type": "refusal", "refusal": text}]}
     return response_body([refusal])
+
+
+def go_body(text: str = "Original caption") -> dict[str, Any]:
+    """A Go chat completion with the list cost covered by the plan allowance."""
+    page = parse_markdown_blocks(text)
+    return {
+        "model": "deepseek-v4.1-flash",
+        "choices": [
+            {
+                "finish_reason": "stop",
+                "message": {"role": "assistant", "content": page.model_dump_json()},
+            }
+        ],
+        "usage": {
+            "prompt_tokens": 1087,
+            "completion_tokens": 1413,
+            "total_tokens": 2500,
+            "cost": 0,
+            "opencode": {
+                "list_cost": 0.00101085,
+                "allowance": 0.00060651,
+                "billing_source": "go",
+                "tokens": {
+                    "input": 1087,
+                    "output": 1413,
+                    "reasoning": 0,
+                    "cache_read": 0,
+                    "cache_write_5m": 0,
+                    "cache_write_1h": 0,
+                },
+            },
+        },
+    }
+
+
+def mock_go(
+    monkeypatch: pytest.MonkeyPatch, *responses: dict[str, Any] | httpx2.Response
+) -> list[httpx2.Request]:
+    requests: list[httpx2.Request] = []
+
+    def handle(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        response = responses[len(requests) - 1]
+        if isinstance(response, httpx2.Response):
+            return response
+        return httpx2.Response(200, json=response)
+
+    monkeypatch.setattr(
+        openai,
+        "DefaultHttpxClient",
+        partial(openai.DefaultHttpxClient, transport=httpx2.MockTransport(handle)),
+    )
+    return requests
 
 
 def decision_body(answers: Sequence[float | None], input_tokens: int = 50) -> dict[str, Any]:
