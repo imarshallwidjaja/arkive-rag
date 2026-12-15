@@ -144,7 +144,8 @@ MAX_FACET_PROPOSALS_CHARS = 54_000
 FACET_DESCRIPTION_STEPS = (200, 60, 0)
 
 # Version families. Code proposes scored candidate pairs and groups them into bounded
-# components; one structured request per component partitions it into families.
+# components. Only a confident negative skips the checked partition of a component.
+VERSION_SCREEN_THRESHOLD = 0.05
 # Share of one document's distinctive sampled word 4-grams the other must hold.
 VERSION_CANDIDATE_CONTAINMENT = 0.35
 # Distinctive sampled 4-grams each document of a 4-gram candidate pair must have; a document
@@ -419,14 +420,6 @@ class CorpusView:
             )
         return found
 
-    def folders(self) -> tuple[str, ...]:
-        """Every folder that holds a document, curator notes included, sorted."""
-        found: set[str] = set()
-        for doc in self.documents:
-            parts = doc.rel_path.split("/")[:-1]
-            found.update("/".join(parts[: i + 1]) for i in range(len(parts)))
-        return tuple(sorted(found))
-
     def evidence(self, section_ids: Sequence[str]) -> tuple[str, ...]:
         """The complete cited sections as support-check evidence, in windows of at most
         `EVIDENCE_WINDOW_CHARS`; evidence that fits is one window."""
@@ -568,17 +561,31 @@ def notes_text(notes: Sequence[CuratorNote]) -> NotesText:
     return NotesText("\n\n".join(blocks), 0)
 
 
-def bounded_lines(lines: Sequence[str], limit: int, what: str) -> str:
-    """`lines` joined while they fit `limit` characters, then a line counting the rest."""
-    kept: list[str] = []
+def bounded_lines(
+    lines: Sequence[str], limit: int, what: str, *, priority: Iterable[int] | None = None
+) -> str:
+    """Select lines in priority order while they fit, then show them in original order."""
+    kept: list[int] = []
     used = 0
-    for index, line in enumerate(lines):
-        if used + len(line) + 1 > limit - 60:
-            kept.append(f"({len(lines) - index} more {what} not listed)")
+    for index in range(len(lines)) if priority is None else priority:
+        size = len(lines[index]) + 1
+        if used + size > limit - 60:
             break
-        kept.append(line)
-        used += len(line) + 1
-    return "\n".join(kept)
+        kept.append(index)
+        used += size
+    shown = [lines[i] for i in sorted(kept)]
+    if len(kept) < len(lines):
+        shown.append(f"({len(lines) - len(kept)} more {what} not listed)")
+    return "\n".join(shown)
+
+
+def _folder_groups(paths: Iterable[str]) -> Collection[list[int]]:
+    """Document ordinals by top-level folder, with one group for all root files."""
+    groups: dict[str, list[int]] = {}
+    for i, path in enumerate(paths):
+        folder, slash, _ = path.partition("/")
+        groups.setdefault(folder if slash else "", []).append(i)
+    return groups.values()
 
 
 # Step 1: organise.
@@ -645,18 +652,26 @@ class DocumentDigest:
 
 
 def digest_batches(digests: Sequence[DocumentDigest]) -> list[tuple[DocumentDigest, ...]]:
-    """Digests packed in path order into batches of at most `MAX_ORGANISE_BATCH_CHARS`."""
-    batches: list[list[DocumentDigest]] = []
+    """Spread each folder across batches, keeping path order within each request."""
+    groups = _folder_groups(d.rel_path for d in digests)
+    # Stagger each folder's relative positions so singleton folders spread across
+    # the collection instead of all landing at its midpoint.
+    order = sorted(
+        ((rank + (group_index + 0.5) / len(groups)) / len(group), i)
+        for group_index, group in enumerate(groups)
+        for rank, i in enumerate(group)
+    )
+    batches: list[list[int]] = []
     size = 0
-    for digest in digests:
-        length = len(digest.line()) + 1
+    for _, i in order:
+        length = len(digests[i].line()) + 1
         if batches and size + length <= MAX_ORGANISE_BATCH_CHARS:
-            batches[-1].append(digest)
+            batches[-1].append(i)
             size += length
         else:
-            batches.append([digest])
+            batches.append([i])
             size = length
-    return [tuple(b) for b in batches]
+    return [tuple(digests[i] for i in sorted(batch)) for batch in batches]
 
 
 def _folders_of(rel_paths: Iterable[str]) -> set[str]:
@@ -666,22 +681,6 @@ def _folders_of(rel_paths: Iterable[str]) -> set[str]:
         for parts in [rel_path.split("/")[:-1]]
         for i in range(len(parts))
     }
-
-
-def batch_folders(
-    folders: Sequence[str], digests: Sequence[DocumentDigest], citable_paths: Sequence[str]
-) -> tuple[str, ...]:
-    """The folders a batch lists, shallowest first, then in path order: those holding a
-    document of the batch, and those holding no citable document at all (only curator notes),
-    which every batch lists."""
-    held = _folders_of(d.rel_path for d in digests)
-    without_citable = set(folders) - _folders_of(citable_paths)
-    return tuple(
-        sorted(
-            (f for f in folders if f in held or f in without_citable),
-            key=lambda f: (f.count("/"), f),
-        )
-    )
 
 
 @dataclass(frozen=True)
@@ -694,7 +693,7 @@ class OrganiseCorpus:
     folders: tuple[str, ...]
     notes: str
     digests: tuple[DocumentDigest, ...]
-    # "batch 2 of 3"; the batches share the folders, notes and instructions.
+    # "batch 2 of 3"; the batches share the notes and instructions.
     batch: str
     feedback: str | None = None
 
@@ -1432,8 +1431,10 @@ def organise(
     one set, and map every proposed type label to one canonical type. One path for every
     corpus size: a small corpus is one batch, and its facets and labels are canonicalised all
     the same."""
-    folders = view.folders()
-    known = frozenset(folders)
+    citable_folders = _folders_of(d.rel_path for d in view.citable)
+    note_folders = _folders_of(d.rel_path for d in view.documents if not d.is_citable)
+    known = frozenset(citable_folders | note_folders)
+    notes_only = note_folders - citable_folders
     shown_notes = notes_text(notes)
     digests = [
         DocumentDigest(
@@ -1452,8 +1453,9 @@ def organise(
 
     def organise_batch(numbered: tuple[int, tuple[DocumentDigest, ...]]) -> BatchOrganisation:
         number, batch = numbered
+        folders = notes_only | _folders_of(d.rel_path for d in batch)
         request = OrganiseCorpus(
-            batch_folders(folders, batch, [d.rel_path for d in view.citable]),
+            tuple(sorted(folders, key=lambda f: (f.count("/"), f))),
             shown_notes.text,
             batch,
             f"batch {number} of {len(batches)}",
@@ -1481,14 +1483,14 @@ def organise(
     def canonical(label: str) -> str:
         return canon.canonical[fold_facet_label(label)]
 
-    canonical_roles = {
-        doc_id: ProposedRole(
+    canonical_roles = {}
+    for doc_id in view.citable_order:
+        role = roles[doc_id]
+        canonical_roles[doc_id] = ProposedRole(
             canonical(role.deliverable_type),
             role.is_feedback,
             tuple(sorted({canonical(t) for t in role.feedback_for_types}, key=fold_text)),
         )
-        for doc_id, role in roles.items()
-    }
     facets = canonicalise_facets(gateway, shown_notes.text, [p.facets for p in proposals], pool)
     return Organisation(
         facets,
@@ -1619,6 +1621,15 @@ def bind_facets(
 
 
 # Step 3: version families.
+
+VERSION_SCREEN_OPERATION = "screen_version_components"
+VERSION_SCREEN_PREDICATE = (
+    "At least one pair of these documents could plausibly be drafts, revisions or format "
+    "exports of the same deliverable for the same engagement and reporting period. Consider "
+    "all pairs, even those not listed as candidates. One possible pair is enough even if "
+    "the other documents are unrelated or the version order is unclear. Include uncertain "
+    "cases; rule this out only if every pair clearly represents distinct deliverables."
+)
 
 
 def _sampled_grams(doc: CorpusDocument) -> frozenset[int]:
@@ -1908,6 +1919,7 @@ class VersionFamilies:
     # Citable document ID to (family ID, status, superseded by).
     members: dict[str, tuple[str, VersionStatus, str | None]]
     dropped_edges: int
+    refusals: int
 
 
 def version_families(
@@ -1919,13 +1931,13 @@ def version_families(
     """Partition the citable documents into version families and order each one.
 
     The first of byte-identical documents in path order represents them. Candidate pairs of
-    representatives form bounded components (`version_components`); each component of two or
-    more is partitioned by one `PartitionVersions` request. A family's ID is its first member
-    in path order, copies included. A family of one document is `sole`. When the request
-    names a latest member, or a family's only representative has copies, that member is
-    `latest` and every other member, copies included, is `superseded` by it in one step;
-    otherwise every representative is `unordered` and a copy is `superseded` by its first
-    copy.
+    representatives form bounded components (`version_components`). Screen each component
+    once; unless the judge confidently rules out every pair, validate a `PartitionVersions`
+    response. A family's ID is its first member in path order, copies included. A family
+    of one document is `sole`. When the request names a latest member, or a family's only
+    representative has copies, that member is `latest` and every other member, copies
+    included, is `superseded` by it in one step; otherwise every representative is
+    `unordered` and a copy is `superseded` by its first copy.
     """
     copies: dict[str, list[str]] = {}
     representative: dict[str, str] = {}
@@ -1935,18 +1947,27 @@ def version_families(
     found = version_components(view.citable_order, version_candidates(view, roles))
     by_component = dict(zip(found.components, found.edges, strict=True))
 
-    def partition(component: tuple[str, ...]) -> tuple[PartitionedFamily, ...]:
+    def partition(component: tuple[str, ...]) -> tuple[tuple[PartitionedFamily, ...], bool]:
         request = PartitionVersions(
             tuple(VersionCard.of(view.document(d)) for d in component), by_component[component]
         )
-        return generate_checked(
+        (probability,) = gateway.judge(
+            VERSION_SCREEN_OPERATION, request.text(), [VERSION_SCREEN_PREDICATE]
+        )
+        if probability is not None and probability < VERSION_SCREEN_THRESHOLD:
+            return tuple(PartitionedFamily((d,), None) for d in component), False
+        checked = generate_checked(
             f"version partition of {', '.join(component)}",
             lambda feedback: gateway.run(replace(request, feedback=feedback)),
             lambda draft: check_partition(draft, component),
         )
+        return checked, probability is None
 
-    partitions = pool.map(partition, found.components)
-    families = [f for p in partitions for f in p]
+    families: list[PartitionedFamily] = []
+    refusals = 0
+    for partitioned, refused in pool.map(partition, found.components):
+        families.extend(partitioned)
+        refusals += refused
     joined = {d for f in families for d in f.doc_ids}
     families += [PartitionedFamily((d,), None) for d in copies if d not in joined]
     result: dict[str, tuple[str, VersionStatus, str | None]] = {}
@@ -1968,7 +1989,7 @@ def version_families(
                     result[doc_id] = (family_id, "unordered", None)
                 else:
                     result[doc_id] = (family_id, "superseded", rep)
-    return VersionFamilies(result, found.dropped_edges)
+    return VersionFamilies(result, found.dropped_edges, refusals)
 
 
 # Step 4: feedback lessons.
@@ -2684,6 +2705,7 @@ class GuideEntry:
     `GUIDE_HEADINGS_PER_DOCUMENT` of its top-level sections."""
 
     doc_id: str
+    rel_path: str
     title: str
     # `DocumentReading.date_label`.
     date_label: str | None
@@ -2720,16 +2742,18 @@ _CATALOG_SETTINGS = (
 
 def render_catalog(entries: Sequence[GuideEntry], budget: int) -> str:
     """The richest catalog within `budget` characters. When even the leanest entries do not
-    all fit, entries are listed in path order up to the budget and the rest counted."""
+    all fit, take one per top-level folder each round and count the rest."""
     for headings, summary_chars, title_chars in _CATALOG_SETTINGS:
-        text = "\n".join(
+        lines = [
             e.render(headings=headings, summary_chars=summary_chars, title_chars=title_chars)
             for e in entries
-        )
+        ]
+        text = "\n".join(lines)
         if len(text) <= budget:
             return text
-    lean = [e.render(headings=0, summary_chars=0, title_chars=80) for e in entries]
-    return bounded_lines(lean, budget, "documents")
+    groups = _folder_groups(e.rel_path for e in entries)
+    rounds = sorted((rank, i) for group in groups for rank, i in enumerate(group))
+    return bounded_lines(lines, budget, "documents", priority=(i for _, i in rounds))
 
 
 @dataclass(frozen=True)
@@ -2849,6 +2873,7 @@ def guide_catalog(view: CorpusView, roles: Mapping[str, DocumentRole]) -> tuple[
         entries.append(
             GuideEntry(
                 doc_id=doc.doc_id,
+                rel_path=doc.rel_path,
                 title=doc.reading.card.title,
                 date_label=doc.reading.date_label,
                 deliverable_type=roles[doc.doc_id].deliverable_type,
@@ -3009,6 +3034,7 @@ def induce(
     guide = write_guide(gateway, request, view)
     refusals = {
         BIND_OPERATION: binding.refusals,
+        VERSION_SCREEN_OPERATION: versions.refusals,
         DEFINITION_OPERATION: glossary.refusals,
         LESSON_SUPPORT_OPERATION: sum(r.refusals for r in lessons),
     }

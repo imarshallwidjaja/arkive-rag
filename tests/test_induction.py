@@ -44,7 +44,7 @@ from arkive_rag.induction import (
     induce,
     term_clusters,
 )
-from arkive_rag.llm import StructuredRequest
+from arkive_rag.llm import BuildCache, StructuredRequest
 from arkive_rag.models import (
     ArkiveError,
     CanonicalTypeDraft,
@@ -72,6 +72,7 @@ from arkive_rag.models import (
     ObservationCard,
     OrganisationDraft,
     ProposedVersionFamily,
+    ProviderError,
     ReadSection,
     RejectedOutputError,
     RenderedPage,
@@ -91,7 +92,10 @@ from tests.support import (
     SPRING_BRIEF,
     SPRING_REVIEW,
     FakeGateway,
+    ScriptedOpenAI,
+    decision_body,
     sec,
+    structured_body,
 )
 
 
@@ -474,6 +478,91 @@ def scale_corpus(documents: int = 260, sections: int = 30) -> CorpusView:
             )
         )
     return view_of(*docs)
+
+
+def uneven_folders() -> CorpusView:
+    memo = reading(["Body."], title="Long title " * 16, summary="Long summary " * 16)
+    note = memo.model_copy(update={"is_curator_note": True})
+    return view_of(
+        *((f"a/{n:03d}/memo.md", memo) for n in range(500)),
+        ("notes/AGENTS.md", note),
+        *((f"root-{n:03d}.md", memo) for n in range(240)),
+        *((f"z/sub/{n:03d}.md", memo) for n in range(18)),
+    )
+
+
+def test_organisation_spreads_small_folders_through_late_batches_in_path_order() -> None:
+    view = uneven_folders()
+    gateway = FakeGateway()
+    with InductionExecutor(1) as pool:
+        result = induction.organise(gateway, view, [], pool)
+
+    batches = gateway.of_type(OrganiseCorpus)
+    assert len(batches) > 5
+    assert sorted(d.doc_id for b in batches for d in b.digests) == sorted(view.citable_order)
+    for batch in batches:
+        paths = [d.rel_path for d in batch.digests]
+        assert paths == sorted(paths)
+        assert len("\n".join(d.line() for d in batch.digests)) <= 44_000
+        assert "notes" in batch.folders
+        assert {f for f in batch.folders if f.startswith("a/")} == {
+            p.rsplit("/", 1)[0] for p in paths if p.startswith("a/")
+        }
+        # The final partial batch need not be large enough to contain every folder.
+        if batch is not batches[-1]:
+            assert {"a", "z", "z/sub"} <= set(batch.folders)
+            assert any("/" not in p for p in paths)
+    assert list(result.roles) == list(view.citable_order)
+
+    # Half the documents share one folder; the rest each have their own. Equal-length
+    # digests leave room for 120 per batch, so both halves should span all eight.
+    paths = [f"a/report-{n:03d}.md" for n in range(480)]
+    paths += [f"b{n:04d}/report.md" for n in range(480)]
+    digests = [
+        induction.DocumentDigest(document_id(p), p, "md", None, "memo", "T" * 120, "S" * 180, ())
+        for p in paths
+    ]
+    mixed = induction.digest_batches(digests)
+    assert sorted(d.rel_path for batch in mixed for d in batch) == paths
+    counts = [sum(d.rel_path.startswith("a/") for d in batch) for batch in mixed]
+    assert all(59 <= count <= 61 for count in counts), counts
+
+
+def test_oversized_guide_shares_space_by_top_folder_and_counts_omissions_on_retry() -> None:
+    view = uneven_folders()
+    gateway = FakeGateway(guide_script=["Missing citations."])
+    induce(view.documents, [], gateway, topic="t", max_concurrency=2)
+
+    initial, rerun = gateway.of_type(WriteGuide)
+    for request in (initial, rerun):
+        text = request.text()
+        assert len(text) <= MAX_GUIDE_TEXT_CHARS
+        catalog = text.split("CATALOG:\n")[1].split("\n\n")[0]
+        assert len(catalog) <= induction.MAX_GUIDE_CATALOG_CHARS
+        shown = re.findall(r"^\[(doc_\w+):\1_sec_001\]", catalog, re.MULTILINE)
+        assert catalog.endswith(f"({len(view.citable) - len(shown)} more documents not listed)")
+        # Nested folders of a/ share a turn, as do all files in the root. Once z/ runs
+        # out, a/ and the root continue to alternate until the budget runs out.
+        large, root, small = view.citable[:500], view.citable[500:740], view.citable[740:]
+        remaining = len(shown) - len(small)
+        expected = large[: (remaining + 1) // 2] + root[: remaining // 2] + small
+        assert shown == [d.doc_id for d in expected]
+
+
+def test_single_batch_full_catalog_and_truncated_flat_catalog_keep_path_order() -> None:
+    paths = ("a/x.md", "a/y.md", "b.md", "c.md", "d.md", "z/memo.md")
+    view = view_of(*((p, reading([p])) for p in paths))
+    gateway = FakeGateway()
+    induce(view.documents, [], gateway, topic="t")
+
+    (batch,) = gateway.of_type(OrganiseCorpus)
+    (guide,) = gateway.of_type(WriteGuide)
+    assert tuple(d.rel_path for d in batch.digests) == paths
+    lines = [f"[{document_id(p)}:{sec(p)}] Memo (no date, memorandum)" for p in paths]
+    assert guide.text().endswith("\n".join(f"{line}: Memo." for line in lines))
+    # The three root files alone, with room for two lean entries and the omission count.
+    flat = induction.render_catalog(guide.catalog[2:5], 196)
+    assert flat == f"{lines[2]}\n{lines[3]}\n(1 more documents not listed)"
 
 
 def test_organisation_scales_in_bounded_batches_and_keeps_every_deliverable_type() -> None:
@@ -1300,13 +1389,56 @@ def test_version_families_join_drafts_and_copies_but_keep_phases_apart() -> None
         phase1: (phase1, "sole", None),
         phase2: (phase2, "sole", None),
     }
-    # The four distinct documents share most of their text: one component, one request,
-    # showing each distinct document once and no decision question.
+    # One plausible pair is enough to partition the entire mixed component. Both
+    # requests see the same representatives in path order, without their copies.
     (request,) = gateway.of_type(PartitionVersions)
     assert [c.doc_id for c in request.cards] == [copy, draft, phase1, phase2]
     assert len(request.overlaps) == 6 and all(score > 0.35 for *_, score in request.overlaps)
     assert "distinct phases or stages of one engagement" in request.instructions
-    assert gateway.judged == []
+    assert gateway.calls == ["screen_version_components", "partition_versions"]
+    assert gateway.judged == [
+        ("screen_version_components", request.text(), [induction.VERSION_SCREEN_PREDICATE])
+    ]
+
+
+def test_version_screen_skips_only_confident_negatives_and_counts_each_refusal() -> None:
+    answers = iter([0.0499, 0.05, None, None])
+
+    class Screen(FakeGateway):
+        def judge(
+            self, operation: str, evidence: str, predicates: Sequence[str]
+        ) -> list[float | None]:
+            super().judge(operation, evidence, predicates)
+            return [next(answers)]
+
+    first = reading(["A"], title="Harbour Report v1")
+    view = view_of(
+        ("a.md", first),
+        ("b.md", reading(["B"], title="Harbour Report v2")),
+        ("c.md", first),
+        ("d.md", reading(["D"], title="River Survey v1")),
+        ("e.md", reading(["E"], title="River Survey v2")),
+        ("f.md", reading(["F"], title="Mill Design v1")),
+        ("g.md", reading(["G"], title="Mill Design v2")),
+        ("h.md", reading(["H"], title="Canal Study v1")),
+        ("i.md", reading(["I"], title="Canal Study v2")),
+    )
+    gateway = Screen()
+    result = induce(view.documents, [], gateway, topic="t", max_concurrency=1)
+
+    a, b, c, d, e, f, g, h, i = view.citable_order
+    assert [[card.doc_id for card in r.cards] for r in gateway.of_type(PartitionVersions)] == [
+        [d, e],
+        [f, g],
+        [h, i],
+    ]
+    assert [op for op, _, _ in gateway.judged] == ["screen_version_components"] * 4
+    assert result.report.judge_refusals == {"screen_version_components": 2}
+    assert result.report.dropped_version_edges == 0
+    # A negative leaves the distinct representatives apart, but not identical copies.
+    assert (result.roles[a].version_status, result.roles[b].version_status) == ("latest", "sole")
+    assert result.roles[c].family_id == result.roles[c].superseded_by == a
+    assert [result.roles[x].superseded_by for x in (d, f, h)] == [e, g, i]
 
 
 def test_byte_identical_documents_are_one_family_and_every_member_names_the_latest() -> None:
@@ -1467,8 +1599,51 @@ def test_an_invalid_partition_is_rerun_once_then_raises() -> None:
         families_of(view, gateway)
 
     initial, rerun = gateway.of_type(PartitionVersions)
+    assert gateway.calls == [
+        "screen_version_components",
+        "partition_versions",
+        "partition_versions",
+    ]
     assert initial.feedback is None and rerun.feedback is not None
     assert "no family lists the documents" in rerun.feedback
+
+
+def test_cached_version_screen_refusal_still_requires_a_checked_partition(tmp_path: Path) -> None:
+    view = view_of(
+        ("a.md", reading(["Draft."], title="Field Report v1")),
+        ("b.md", reading(["Final."], title="Field Report v2")),
+    )
+    first, last = view.citable_order
+    api = ScriptedOpenAI()
+    api.script("/decisions", decision_body([None]))
+    api.script(
+        "/responses",
+        structured_body(partition(([first], None))),
+        structured_body(partition(([last, first], last))),
+    )
+    with BuildCache(tmp_path / "cache.db") as cache, InductionExecutor(1) as pool:
+        gateway = api.gateway(cache=cache)
+        for _ in range(2):
+            result = induction.version_families(gateway, view, report_roles(view), pool)
+            assert result.members[first] == (first, "superseded", last)
+            assert result.refusals == 1
+            assert {row.operation: row.calls for row in gateway.meter.rows()} == {
+                "screen_version_components": 1,
+                "partition_versions": 2,
+            }
+
+
+def test_version_screen_provider_failure_stops_before_partition() -> None:
+    view = view_of(
+        ("a.md", reading(["Draft."], title="Field Report v1")),
+        ("b.md", reading(["Final."], title="Field Report v2")),
+    )
+    api = ScriptedOpenAI()
+    api.script("/decisions", decision_body([]))
+    api.defaults["VersionPartitionDraft"] = partition((list(view.citable_order), None))
+    with InductionExecutor(1) as pool, pytest.raises(ProviderError, match="0 answers for 1"):
+        induction.version_families(api.gateway(), view, report_roles(view), pool)
+    assert not api.requests("/responses")
 
 
 def test_families_from_a_partition_keep_every_snapshot_family_invariant(tmp_path: Path) -> None:
@@ -1898,6 +2073,7 @@ def test_every_induction_request_stays_within_the_prompt_bound_on_its_rerun() ->
     catalog = tuple(
         induction.GuideEntry(
             f"doc_{n:010d}",
+            f"{n:04d}.md",
             "title " * 40,
             None,
             "type",
@@ -1959,9 +2135,9 @@ def test_every_induction_request_stays_within_the_prompt_bound_on_its_rerun() ->
         induction.VersionCard(
             f"doc_{n:010d}",
             "folder/" * 400,
-            "pdf",
-            900,
-            "2025-01-01 (printed)",
+            "docx",
+            10**19 - 1,
+            "d" * 40 + " (printed, not parsed)",
             "type " * 400,
             (LocatedAttribute(name="client", value="c " * 500, section_ordinal=1),) * 40,
             "title " * 400,
@@ -1971,13 +2147,15 @@ def test_every_induction_request_stays_within_the_prompt_bound_on_its_rerun() ->
         for n in range(MAX_VERSION_COMPONENT_DOCS)
     )
     overlaps = tuple((a.doc_id, b.doc_id, 0.123456) for a, b in itertools.combinations(cards, 2))
+    largest = PartitionVersions(cards, overlaps)
+    assert len(largest.text()) + len(induction.VERSION_SCREEN_PREDICATE) <= MAX_PROMPT_CHARS
     requests: list[Any] = [
         OrganiseCorpus(folders, notes, induction.digest_batches(digests)[0], "batch 1 of 9"),
         CanonicaliseTypes(labels),
         CanonicaliseFacets(notes, proposed_values),
         induction.SelectFacets(notes, candidates),
         induction.GroupFacetValues(notes, candidate),
-        PartitionVersions(cards, overlaps),
+        largest,
         WriteGuide(
             "t",
             notes,
