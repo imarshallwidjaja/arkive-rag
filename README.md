@@ -51,7 +51,7 @@ By default the build reads every file with the larger `gpt-6.1-sol` model at Ope
 
 When OpenAI refuses to transcribe a page, the build stops. `--allow-go-transcription-fallback` sends that page to OpenCode Go instead, and needs a separate `OPENCODE_GO_API_KEY`. [Data boundaries, security, and cost](docs/security-privacy-and-cost.md#data-sent-to-openai-by-situation) explains what that sends and costs.
 
-`search` and `grep` also accept `--filter FACET=VALUE`, `--type` for a document type, and `--versions all` to include superseded drafts. Arkive works out the filter names and document types for each collection, so read them from the `inspect` output first.
+`search` and `grep` also accept `--filter FACET=VALUE`, `--type` for a document type, and `--versions all` to include superseded drafts. Arkive works out the filter names and document types for each collection, and `build --facet-map` can add one filter whose values a curator assigns per file ([Curated filter map](docs/appendices/build-and-parsing.md#curated-filter-map)), so read them from the `inspect` output first.
 
 ## Documentation
 

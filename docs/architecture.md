@@ -54,7 +54,7 @@ The sections below follow the data:
 | `passages.py` | Text passages, with no I/O: what a unit of section Markdown is (`standing_units`), what an aside (a visual transcript or an annotation) is and its removal (`without_asides`), the one GFM table parser and renderer (`split_table_cells`, `tables`, `render_table`, `abridge_tables`), word 4-gram `shingles` and `containment` with their thresholds, and which units of a corpus recur (`recurring_units`, over plain `TextDocument` records). Induction, the drafting packet and the evaluation harness all measure text with it. |
 | `snapshot.py` | The SQLite schema, the atomic writer, and `TopicSnapshot`, the read-only query surface (facet filters, hybrid search, grep, sections, pages, glossary lookup, document pages and the drafting packet). |
 | `server.py` | `TopicCatalog` (open snapshots keyed by topic), the eleven MCP tools and the server instructions. |
-| `cli.py` | The `arkive-rag` command. It resolves `build`'s `--routing`, `--service-tier` and `--allow-go-transcription-fallback`, and it is the only package module that reads `.env` and constructs `OpenAIGateway` (through `query_embedder_for`, which `remote` reuses); the evaluation harness in `evals/` does the same for its own runs. |
+| `cli.py` | The `arkive-rag` command. It resolves `build`'s `--routing`, `--service-tier`, `--allow-go-transcription-fallback` and `--facet-map`, and it is the only package module that reads `.env` and constructs `OpenAIGateway` (through `query_embedder_for`, which `remote` reuses); the evaluation harness in `evals/` does the same for its own runs. |
 | `pinned_snapshot.py` | `prepare_pinned_snapshot`: one object, pinned by its SHA-256, streamed through the narrow `ObjectStore` protocol into a digest-named file with the byte limit, length and digest checks, and verified cache reuse. It makes no network call itself. |
 | `remote.py` | The `arkive-rag-remote` command: environment settings (`RemoteSettings`), the botocore `S3ObjectStore`, the `BearerGate` ASGI gate and `remote_app`, and `serve_remote`, which opens the catalog before the listener starts. It never reads `.env`. |
 
@@ -79,8 +79,8 @@ the corpus stops the build with `UnsafePathError`, and each source is read once
 without following symlinks. Every later step reads those bytes: LibreOffice
 converts a private copy of a Word or PowerPoint file, and Docling and openpyxl
 read a workbook or HTML page from an in-memory stream, never from a path. The
-snapshot and the build cache must be different files outside the corpus
-directory.
+snapshot, the build cache and a `--facet-map` file must be different files
+outside the corpus directory.
 
 PDF, Word and PowerPoint files are paged formats (`PAGED_FORMATS`): they are
 rendered and transcribed page by page. Markdown, Excel and HTML files have no
@@ -692,6 +692,53 @@ note verbatim. No step caps how many deliverable types a corpus has.
    several values of a facet or none. Values no document holds are then
    pruned, and so are facets with fewer than two populated values; the build
    report names both.
+
+   **Curated facet map.** `build --facet-map PATH` supplies one facet with
+   curator-assigned values. `cli.build` loads it with `MappedCorpus.load`
+   after `check_build_paths` and before it opens `BuildCache` or constructs a
+   gateway, so a bad map stops the build before any document is read, before
+   the `PRICES` check of `--max-cost` and before any provider call. The file
+   must be a regular file by `lstat` (a symlink is refused), outside the
+   corpus, not the snapshot, the cache or the cache's `-wal`, `-shm` or
+   `-journal` file, and not a hard link to a corpus file. It holds one UTF-8
+   JSON object with exactly the keys `name` (snake_case), `description`,
+   `values` (label to description) and `assignments` (exact corpus-relative
+   POSIX path to one label), all strings. A duplicate key at any level, an
+   extra or missing key, a non-string or empty value, a blank description,
+   a label with surrounding whitespace or over 600 characters, two labels
+   with one `fold_facet_label` form, a missing or extra path (curator notes
+   take no entry), a label outside `values`, a value no file holds, or fewer
+   than two values raises an error. Paths match exactly, with no globs,
+   folders or aliases, and each file takes one canonical value. The map is
+   checked against the same discovery that the build then compiles.
+
+   The map's facet replaces an induced facet of the same name wholesale,
+   path-bound or content-bound, or is appended when induction proposed none.
+   It is content-bound, with no folders, and is assigned to citable
+   documents only, never to curator notes. No model judges its assignments: no `bind_facets` predicate
+   asks about it, while every other content-bound facet is judged as above.
+   `WriteGuide` shows its name, description and value labels within the
+   guide's facet bounds, as for an induced facet, and the prompt marks the
+   facet as curator-assigned; value descriptions are stored but not shown to
+   the guide. Its name and each document's label enter the breadcrumbs that
+   are embedded. No model receives the map file. The six-facet cap is checked
+   after pruning, so a map that leaves more than six facets stops the build
+   after the organising calls.
+
+   `build_settings.facet_map` records `name` and `sha256`, the SHA-256 of the
+   map file's bytes. Document IDs, `corpus_fingerprint`, the ranking
+   algorithm and schema `7.0` are unchanged, and a build without the option
+   behaves as before. The breadcrumb labels take part in FTS5 and dense
+   scoring, so result order can change.
+   Adding, removing, renaming or moving a file requires a regenerated map; a
+   file edited at the same path keeps its label. A changed map leaves every
+   reading cache key unchanged: the build still reads and hashes the source
+   bytes, and with a cache it reuses every render and reading response, but it
+   can change other facets' `bind_facets`
+   requests, the guide request and the embedded breadcrumbs, so those miss
+   the cache. [Curated filter
+   map](appendices/build-and-parsing.md#curated-filter-map) in Appendix A has
+   the operator description and an example.
 3. **Version families** (`partition_versions`, medium effort). A version
    family groups drafts, revisions and format exports of one deliverable.
    Byte-identical citable documents (the same `sha256`) are one family
@@ -1185,7 +1232,7 @@ Tables (schema version `7.0`):
 
 | Table | Contents |
 | --- | --- |
-| `corpus_meta` | `schema_version`, `topic`, `title`, `created_at`, `corpus_fingerprint`, `arkive_version`, `embedding_model`, `embedding_dimensions`, `guide_markdown`, `build_settings` (JSON: the gateway's models and service tier, `routing`, `reader_model_overrides`, `efforts` per operation and `rendering`) and `build_report` (JSON, as printed by `build`). |
+| `corpus_meta` | `schema_version`, `topic`, `title`, `created_at`, `corpus_fingerprint`, `arkive_version`, `embedding_model`, `embedding_dimensions`, `guide_markdown`, `build_settings` (JSON: the gateway's models and service tier, `routing`, `reader_model_overrides`, `efforts` per operation, `rendering` and, with `--facet-map`, `facet_map`) and `build_report` (JSON, as printed by `build`). |
 | `curator_notes` | Verbatim `AGENTS.md` files with their path. |
 | `documents` | One row per source file: `doc_id`, `ordinal` (path order), `rel_path`, `sha256`, `format`, `title`, `doc_date` (as printed, or the metadata date), `doc_date_iso` and `doc_date_basis` (`printed` or `metadata`; both null or both set, and when set `doc_date` agrees: a metadata date's `doc_date` is `doc_date_iso`, and a printed one parses to it), `deliverable_type` (canonical; a curator note's card type), `summary`, `page_count`, `is_curator_note`, `is_feedback`, `feedback_for_json`, `family_id`, `version_status` (`sole`, `latest`, `superseded` or `unordered`) and `superseded_by` (set exactly when superseded). |
 | `deliverable_types` | Each canonical type with its order and description. |

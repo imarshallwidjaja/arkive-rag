@@ -89,12 +89,80 @@ This pass runs once over the whole collection, using the model's record of each 
    Type lists over 60,000 characters and filter proposals over 54,000 characters take extra requests in batches of up to 160 items. Independent batches run in parallel under `--max-concurrency`. For large filter lists, the model selects the filters and groups their numbered values.
 
    Before batching values and again when combining the answers, Arkive joins matching names and links each alias to any value with that name. It ignores differences in case and dash style. A shared abbreviation alone leaves the values separate. Arkive drops aliases that still refer to several values. Each group keeps all its folders. Folder paths that differ only in case give one alias when they belong to the same value and no other value claims that spelling.
-2. **Assigning filter values.** Values of a folder-based filter come from folder names. For a text-based filter, `gpt-6-luna` decides each document's value from its record and outline. Values no document uses, and filters with fewer than two used values, are removed and listed in the build report.
+2. **Assigning filter values.** Values of a folder-based filter come from folder names. For a text-based filter, `gpt-6-luna` decides each document's value from its record and outline. A [curated filter map](#curated-filter-map) assigns one filter's values from a file instead. Values no document uses, and filters with fewer than two used values, are removed and listed in the build report.
 3. **Version groups.** Arkive pairs documents that share many identical four-word sequences, or whose titles and filenames overlap within one type. Text shared by more than 12 documents is ignored, because it is boilerplate. Pairs join documents into groups of at most 16. A weaker pair that would make a group larger is dropped and counted in the build report. Byte-identical copies are grouped without a model call. Only these candidate groups are screened. For each one, `gpt-6-luna` first estimates whether any pair of its documents could be versions of one deliverable. When the probability is below 0.05, each document stays on its own, together with any byte-identical copies, and no further request is made. Otherwise, or when the screen is refused, one `gpt-6.1-sol` request splits the documents into sets of versions of one deliverable. It names a latest version only when one clearly replaces the others, and a file's saved date never proves that. The latest version is marked `latest` and the others `superseded`. When the order is unclear, every version is marked `unordered`.
 4. **Reviewer lessons.** For each feedback document, `gpt-6.1-sol` extracts lessons for future work, each with a quote. Arkive finds each quote in a section, and `gpt-6-luna` confirms the section's lessons in one request. Unconfirmed lessons are dropped and counted in the build report.
 5. **Glossary.** The terms each document uses become glossary entries with cited meanings. `gpt-6-luna` checks each proposed definition against its cited evidence, and an unsupported definition is left empty. An empty definition means only that the cited evidence did not establish one. The collection may still define the term elsewhere.
 6. **Standard wording.** Without a model call, Arkive compares the paragraphs, list items and table header rows of every document, and groups those that appear in more than one document. It keeps a sample of the matching text from each document that holds it.
 7. **Collection guide.** `gpt-6.1-sol` writes a 4,000 to 8,000 character overview of the collection from its documents, filters, types, glossary and notes. The hard limit is 16,000 characters. When the list of documents shown to the model is too long even with short entries, it takes one document from each top-level folder in turn until the list is full, shows them in path order and counts the rest. Arkive checks that every citation in the guide points to a real section of the document it names.
+
+### Curated filter map
+
+`arkive-rag build --facet-map PATH` adds one filter whose values a curator assigns file by file, so no model decides them. Use it for a property the team knows but the documents and folder names do not state reliably. The map is one UTF-8 JSON object with exactly four keys:
+
+- `name`: the filter name, in snake_case.
+- `description`: what the filter records.
+- `values`: each value label mapped to its description.
+- `assignments`: the path of every file the build reads, relative to the folder and written with `/`, mapped to one label.
+
+This map adds a `survey_sensor` filter to the tracked fictional `coastal-survey-projects` collection. It lists all eight files and leaves out the curator note `q103-fennick-canal/AGENTS.md`:
+
+```json
+{
+  "name": "survey_sensor",
+  "description": "Main survey sensor of the job the document belongs to.",
+  "values": {
+    "Multibeam echosounder": "Sonavex R4 multibeam echosounder on a survey boat, for channel and canal bathymetry.",
+    "Airborne laser scanner": "Lumora HX laser scanner flown from a light aircraft over a quarry pit."
+  },
+  "assignments": {
+    "q101-brenlow-estuary/q101-proposal.md": "Multibeam echosounder",
+    "q101-brenlow-estuary/q101-review-feedback.md": "Multibeam echosounder",
+    "q101-brenlow-estuary/q101-technical-memorandum.md": "Multibeam echosounder",
+    "q102-oskary-quarry/q102-proposal.md": "Airborne laser scanner",
+    "q102-oskary-quarry/q102-review-feedback.md": "Airborne laser scanner",
+    "q102-oskary-quarry/q102-technical-memorandum.pdf": "Airborne laser scanner",
+    "q103-fennick-canal/q103-proposal.md": "Multibeam echosounder",
+    "q103-fennick-canal/q103-technical-memorandum.md": "Multibeam echosounder"
+  }
+}
+```
+
+Save it outside the collection, for example as `/tmp/arkive-examples/coastal-survey-sensor.json`, and pass it to the build:
+
+```sh
+uv run --locked arkive-rag build evals/example_corpora/coastal-survey-projects \
+  -o /tmp/arkive-examples/coastal-survey-projects.arkive.db \
+  --cache /tmp/arkive-examples/coastal-survey-projects.cache.db \
+  --facet-map /tmp/arkive-examples/coastal-survey-sensor.json \
+  --max-cost 2
+
+uv run --locked arkive-rag grep /tmp/arkive-examples/coastal-survey-projects.arkive.db \
+  "RTK" --filter "survey_sensor=Airborne laser scanner"
+```
+
+The build checks the map before it opens the cache, reads any document or makes any paid call. It stops with an error when the map breaks any of these rules:
+
+- The map must be a regular file, not a symbolic link. It must sit outside the collection folder, must not be the snapshot, the cache or a file SQLite keeps beside the cache, and must not be a hard link to a collection file.
+- The JSON holds no duplicate key at any level, no key besides the four above, and only strings inside them.
+- The name, the filter description, every label and every value description are non-blank. A label has no leading or trailing spaces and is at most 600 characters long. Two labels may not become the same when case and dash style are ignored.
+- Every path is exact: no folders, wildcards or other spellings. The map lists every file the build reads except `AGENTS.md` notes, each once, and no other path.
+- Each file gets exactly one label, and every label is a key of `values`. Every value is assigned to at least one file, and the map has at least two values. A value has no aliases.
+
+When the organising pass proposes a filter with the map's name, folder-based or text-based, the map's filter replaces it whole. Otherwise the map's filter is added, even though the model never proposed it. No model judges the map's assignments, so its values bring no `gpt-6-luna` calls. Arkive judges every other text-based filter as before. The limit of six filters is checked after unused values and filters are removed: if the collection still has more than six, the build stops with an error. That check comes after the paid organising calls.
+
+The map's filter is stored as a text-based filter with per-document values and no folders. Curator notes get no value from it. The guide request shows the model the filter's name, its description and its value labels, each cut to the guide's length limits, and marks the filter as assigned by the curator. The value descriptions are stored in the snapshot but are not part of the guide request. Each chunk's breadcrumb carries the filter name and its document's label, so both are part of the text sent for embedding. Arkive sends no map file to any model.
+
+The snapshot's build settings record `facet_map`: the filter name and the SHA-256 of the map file's bytes. `arkive-rag inspect` prints them. A map changes no document ID, collection fingerprint, ranking method or snapshot schema (`7.0`), and a build without `--facet-map` behaves as before. The filter name and labels in each breadcrumb take part in keyword and meaning-based scoring, so search results can come back in a different order.
+
+**Keeping the map current.** A file that is added, removed, renamed or moved stops the build until the map lists exactly the files present. A file edited in place keeps its path, so its entry and label stay valid. This command prints, in sorted order, the paths that need an entry:
+
+```sh
+(cd evals/example_corpora/coastal-survey-projects &&
+  find . -path '*/.*' -prune -o -type f ! -name AGENTS.md -print | sed 's|^\./||' | LC_ALL=C sort)
+```
+
+A changed map, or a first map for a cached collection, changes no reading request. The build still reads and hashes every file, and with `--cache` it reuses the stored page renders, transcriptions and document records. It can change other requests: the yes/no requests that judge each document's other text-based filters, the guide request and the chunk embeddings. Those requests miss the cache and are paid again.
 
 ## Storing the snapshot
 
@@ -124,14 +192,14 @@ A snapshot holds:
 | Merging a long document's record | `gpt-6.1-sol`, low effort | One per document whose sections took more than one batch. |
 | Filters, type merging, version groups, glossary, guide | `gpt-6.1-sol`, medium effort | Filters once per batch of digests; filter merging and type merging once per collection, or several batched requests for long lists; the guide once per collection; one per version group that screening does not rule out; the glossary once per batch of terms. |
 | Reviewer lessons | `gpt-6.1-sol`, low effort | One per batch of a feedback document's sections. |
-| Text-based filter values, version-group screening and support checks | `gpt-6-luna`, through OpenAI's Decisions API | One per document for text-based filters, one per candidate version group, one per glossary definition, and one per section that holds reviewer lessons. |
+| Text-based filter values, version-group screening and support checks | `gpt-6-luna`, through OpenAI's Decisions API | One per document for text-based filters other than a [curated map's](#curated-filter-map), one per candidate version group, one per glossary definition, and one per section that holds reviewer lessons. |
 | Chunk vectors | `text-embedding-3-large` | In batches over the whole collection. |
 
 The counts are the baseline. Reruns after rejected output, high-effort transcription retries, and support checks split into several requests for size add calls. With the [transcription fallback](#transcription-fallback-to-opencode-go) turned on, each transcription request that OpenAI refuses adds one OpenCode Go call.
 
 With `--cache`, every model response is stored under a hash of its request. A generation request's hash covers the step, model, reasoning effort, instructions, text, output schema and any page image, and a page's text includes the end of the previous page's transcript. The service tier is not part of it, so a stored response is reused under either tier and under any routing preset that sends the same request to the same model. A Decisions request's hash covers the step, model, evidence and questions, and an embedding request's hash covers the model, dimensions and texts.
 
-A rebuild makes no paid calls only when the cache already holds a response for every request it makes. Anything that changes a request causes a miss: a new or edited file, a different routing preset, or an Arkive version that renders pages differently or words a request differently. A miss can change later requests too: a changed transcript can change the next page's request, the document's records and the organising pass. Adding a file reads only that file, and the organising pass is requested again because the collection changed. Requests whose inputs are still identical are answered from the cache.
+A rebuild makes no paid calls only when the cache already holds a response for every request it makes. Anything that changes a request causes a miss: a new or edited file, a different routing preset, a changed [curated filter map](#curated-filter-map), or an Arkive version that renders pages differently or words a request differently. A miss can change later requests too: a changed transcript can change the next page's request, the document's records and the organising pass. Adding a file reads only that file, and the organising pass is requested again because the collection changed. Requests whose inputs are still identical are answered from the cache.
 
 `build` prints the paid calls, tokens and estimated cost, with the cost of each step, then the build report. The report counts what the checks removed or could not confirm:
 

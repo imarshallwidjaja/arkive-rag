@@ -13,11 +13,13 @@ Arkive sends document content to OpenAI only while it builds a snapshot. An opt-
 | Situation | Sent to OpenAI | Stays local |
 | --- | --- | --- |
 | **First build** | Page images and page text, to transcribe them. Document sections, including the text of Excel and HTML files, to summarise them. Folder names, `AGENTS.md` notes and document summaries, to organise the collection. Text passages, to compute embeddings (numeric vectors used for meaning-based search). | Source files, rendered pages, and the finished snapshot. |
-| **Rebuild of an unchanged folder with a build cache** | Nothing, when the cache already holds an answer for every request. A different routing preset, or an Arkive version that renders pages or words its requests differently, sends the affected content again. | Everything else. |
+| **Rebuild of an unchanged folder with a build cache** | Nothing, when the cache already holds an answer for every request. A different routing preset, a changed curated filter map, or an Arkive version that renders pages or words its requests differently, sends the affected content again. | Everything else. |
 | **Serving with an API key** | The text of each search query, and the first 8,000 characters of the project facts given for a draft, to compute embeddings. No document content is sent. | The snapshot and every tool result. |
 | **Serving without an API key** | Nothing. Every tool except meaning-based search works. | Everything. |
 
 The diagram and table show a build without the transcription fallback. With `arkive-rag build --allow-go-transcription-fallback`, a page transcription request that OpenAI explicitly refuses goes to the DeepSeek model `deepseek-v4.1-flash` on [OpenCode Go](https://opencode.ai/docs/go), a paid model service. That request carries the transcription instructions, the page image, any text layer on the page, the end of the previous page's transcript and, on a retry, the numbers or filenames that the earlier transcript missed. OpenCode Go's terms and your Go workspace's privacy settings govern that data. Builds without the option send nothing to OpenCode Go, and no other step sends it anything. [Transcription fallback to OpenCode Go](appendices/build-and-parsing.md#transcription-fallback-to-opencode-go) in Appendix A gives the exact rules.
+
+A build with a [curated filter map](appendices/build-and-parsing.md#curated-filter-map) (`--facet-map`) sends the map's filter name, its description and its value labels to OpenAI in the request that writes the collection guide. The filter name and each document's label are also part of the text sent for embeddings. Arkive does not send the map file itself.
 
 The AI assistant that calls Arkive is a separate program. It sends the tool results it receives to whatever model it uses, under that assistant's own data terms.
 
@@ -64,7 +66,7 @@ You can also set both choices with the `ARKIVE_ROUTING` and `ARKIVE_SERVICE_TIER
 | Rebuild of the same archive with no changes, using the build cache | 0 | $0.00 |
 | First build of a 9-file collection (`creator-campaigns`, `coastal-survey-projects` or `acoustic-consultancy-files`) | 31 to 42 | $0.18 to $0.37 |
 
-Reading pages and describing each document make up most of the cost of the large archive, so build cost grows mainly with the number of rendered pages and the amount of document text. Adding one file to a cached build reads only that file and repeats the collection-wide pass, as long as the cache holds the earlier requests. On the previous version, adding a 127th Markdown file this way cost $0.28.
+Reading pages and describing each document make up most of the cost of the large archive, so build cost grows mainly with the number of rendered pages and the amount of document text. Adding one file to a cached build reads only that file and repeats the collection-wide pass, as long as the cache holds the earlier requests. On the previous version, adding a 127th Markdown file this way cost $0.28. A changed curated filter map reuses every cached page reading and document record, but can repeat the per-document filter checks, the guide and the embeddings.
 
 **Serving costs.** The local server costs nothing to run beyond the optional query embeddings. The remote server also runs on a paid host, which bills the service, the snapshot's storage and any volume; [Serving a snapshot remotely](remote-serving.md#data-sent-off-the-server-and-cost) describes those costs. Neither server has a spending limit on query embeddings.
 
