@@ -232,7 +232,15 @@ moved. Each PDF, Word and PowerPoint file follows one path:
    a filename is missing from the first (low effort) transcript, or recall is
    below 0.95 (1.0 when the page has one or two anchors), the page is
    transcribed once more at high effort and the missing values are named in
-   the request. After that retry, a missing filename or recall below 0.85
+   the request. A page with no anchors passes the first attempt, with one
+   exception: when an original PDF renders one page with no non-whitespace
+   native text and the first transcript has neither blocks nor visuals, that
+   high-effort retry runs too, and its request says the earlier transcript was
+   empty and asks for a visual of whatever the page shows, without inventing
+   text. An empty retry stands, so the document has no sections and
+   `observe_document` raises `the document has no text to read`. A blank page
+   of a longer document is accepted from its first attempt. After a retry for
+   missing values, a missing filename or recall below 0.85
    raises `TranscriptionFidelityError` naming the file, page and missing
    values, and the build stops. Before raising, a PDF source gets one more
    check of the retry's transcript, which sends no request: number anchors
@@ -1080,7 +1088,8 @@ Appendix A has the operator table. The test reads the whole file and is
 independent of the per-page image-only rendering rule. Every reasoning
 effort, the fidelity gate and its high-effort retry (on the same model) are
 unchanged; a page with no native text has no anchors, so the gate has
-nothing to check. Every other operation keeps its model, and curator notes
+nothing to check, and only an empty first transcript of a one-page textless
+PDF gets the retry. Every other operation keeps its model, and curator notes
 still take no model call. `build_settings` adds `routing` (the preset),
 `reader_model_overrides` (route to model, empty for `quality`), `service_tier`
 and `rendering.single_raster_pdf`; no stored table or column changes, so snapshots built before

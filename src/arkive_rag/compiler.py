@@ -324,7 +324,8 @@ part gives a date, copy the chosen part's Date exactly as written; do not reform
 
 @dataclass(frozen=True)
 class PageTranscription:
-    """Transcribe one rendered page. `missing_values` names anchors an earlier attempt lost."""
+    """Transcribe one rendered page. `missing_values` names anchors an earlier attempt lost;
+    `after_empty_reading` says an earlier attempt returned neither blocks nor visuals."""
 
     operation: ClassVar[str] = "transcribe_page"
     output: ClassVar[type[PageExtraction]] = PageExtraction
@@ -334,6 +335,7 @@ class PageTranscription:
     prev_context: str | None
     effort: Effort
     missing_values: tuple[str, ...] = ()
+    after_empty_reading: bool = False
 
     def text(self) -> str:
         text = f"NATIVE TEXT LAYER:\n{self.native_text or '(none: the page has no text layer)'}\n"
@@ -343,6 +345,13 @@ class PageTranscription:
             text += (
                 "\nA previous transcription dropped these values. Each appears on the page;"
                 f" transcribe them exactly where they occur: {', '.join(self.missing_values)}\n"
+            )
+        if self.after_empty_reading:
+            text += (
+                "\nA previous transcription returned no blocks and no visuals. When the page"
+                " shows any object, material, texture, colour or mark, add a visual that"
+                " describes what is observable, even when nothing on it is lettered. Never"
+                " invent text. Return nothing only when the page is truly blank.\n"
             )
         return text
 
@@ -1931,8 +1940,11 @@ def transcribe_with_fidelity(
     webp_bytes: bytes,
     prev_context: str | None,
     native_evidence: Callable[[], NativePageEvidence] | None,
+    retry_empty_reading: bool = False,
 ) -> PageExtraction:
-    """Transcribe a page through `FIDELITY_ATTEMPTS`. When the last attempt fails, it is
+    """Transcribe a page through `FIDELITY_ATTEMPTS`. With `retry_empty_reading`, a first
+    attempt with neither blocks nor visuals fails, and the retry says so; an empty retry is
+    returned as the page's reading. When the last attempt fails, it is
     checked once more against the source PDF's evidence for the page (`native_page_evidence`),
     read only then; a source that is not a PDF has none. The anchors that stand only in the
     PDF's running pagination leave the page's anchors, and a signed anchor that is the right
@@ -1942,6 +1954,7 @@ def transcribe_with_fidelity(
     filenames, numbers = fidelity_anchors(body_text)
     total = len(filenames) + len(numbers)
     missing: list[str] = []
+    after_empty = False
     for attempt in FIDELITY_ATTEMPTS:
         extraction = gateway.run(
             PageTranscription(
@@ -1950,12 +1963,18 @@ def transcribe_with_fidelity(
                 prev_context=prev_context,
                 effort=attempt.effort,
                 missing_values=tuple(missing),
+                after_empty_reading=after_empty,
             )
         )
         missing = missing_anchors(page_number, extraction, filenames, numbers)
         threshold = attempt.threshold if total >= 3 else attempt.few_anchor_threshold
-        if _fidelity_ok(missing, filenames, total, threshold):
-            return extraction
+        if not _fidelity_ok(missing, filenames, total, threshold):
+            continue
+        empty = not (extraction.blocks or extraction.visuals)
+        if retry_empty_reading and empty and not after_empty:
+            after_empty = True
+            continue
+        return extraction
     # A lost filename fails the page whatever else is exempt, so the marks are not read.
     if native_evidence is not None and numbers and not _lost_filename(missing, filenames):
         evidence = native_evidence()
@@ -2657,6 +2676,9 @@ def _transcribe_pages(
     if pdf is not None:
         by_page = partial(native_page_evidence, page_texts=texts)
         evidence = cache(partial(_named, source, by_page, pdf))
+    # A one-page original PDF with no text layer that reads as empty would leave the document
+    # nothing to read; a blank page of a longer document is a valid reading.
+    lone_textless = pdf is not None and len(rendered) == 1 and not rendered[0][0].strip()
     results: list[tuple[int, PageExtraction]] = []
     prev_context: str | None = None
     for index, (native_text, webp) in enumerate(rendered):
@@ -2670,6 +2692,7 @@ def _transcribe_pages(
             webp_bytes=webp,
             prev_context=prev_context,
             native_evidence=None if evidence is None else _page_of_document(evidence, index),
+            retry_empty_reading=lone_textless,
         )
         results.append((number, extraction))
         # Continuation flags use the preceding page's block tail. Changes propagate to the

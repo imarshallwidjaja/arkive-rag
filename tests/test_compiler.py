@@ -117,6 +117,7 @@ from tests.support import (
     StyledRun,
     TaggedRun,
     sec,
+    structured_body,
     write_docx,
     write_flat_presentation,
     write_pdf,
@@ -681,6 +682,73 @@ def test_fidelity_gate_fails_loudly_when_a_filename_stays_missing() -> None:
             native_evidence=unread_evidence,
         )
     assert gateway.transcribe_calls == [("low", ()), ("high", ("harbour_dry_depth_thresh.tif",))]
+
+
+UNLETTERED = VisualTranscript(label="Cover", transcript="Plain green cloth binding, no lettering.")
+
+
+def read_textless(pdf: bytes, gateway: Any) -> Any:
+    return read_document(source_file("cover.pdf", "pdf"), pdf, gateway)
+
+
+def test_an_empty_reading_of_a_single_textless_pdf_page_is_retried_once_at_high_effort() -> None:
+    gateway = FakeGateway(page_script=[page(), page(visuals=(UNLETTERED,))])
+
+    reading = read_textless(raster_pdf(), gateway)
+
+    assert gateway.transcribe_calls == [("low", ()), ("high", ())]
+    first, retry = gateway.of_type(PageTranscription)
+    assert (first.after_empty_reading, retry.after_empty_reading) == (False, True)
+    assert UNLETTERED.transcript in "".join(s.markdown for s in reading.sections)
+
+
+def test_a_single_textless_pdf_page_that_stays_empty_has_no_text_to_read() -> None:
+    gateway = FakeGateway(page_script=[page(), page()])
+
+    with pytest.raises(ConversionError, match=r"cover\.pdf: the document has no text to read"):
+        read_textless(raster_pdf(), gateway)
+    assert gateway.transcribe_calls == [("low", ()), ("high", ())]
+
+
+def test_a_visual_reading_of_a_textless_page_and_blank_pages_of_longer_pdfs_are_kept(
+    tmp_path: Path,
+) -> None:
+    single = FakeGateway(page_script=[page(visuals=(UNLETTERED,))])
+    read_textless(raster_pdf(), single)
+    pages = write_pdf(tmp_path / "two.pdf", [[], []]).read_bytes()
+    longer = FakeGateway(page_script=[page(visuals=(UNLETTERED,)), page()])
+    read_textless(pages, longer)
+
+    assert single.transcribe_calls == [("low", ())]
+    assert longer.transcribe_calls == [("low", ()), ("low", ())]
+
+
+def test_a_cached_empty_reading_is_kept_and_only_the_retry_is_requested(tmp_path: Path) -> None:
+    pdf = raster_pdf()
+    ((native, webp),) = render_source(
+        source_file("cover.pdf", "pdf"), pdf, hashlib.sha256(pdf).hexdigest(), None
+    ).pages
+    api = ScriptedOpenAI()
+    api.script("/responses", structured_body(page()))
+    with BuildCache(tmp_path / "cache.db") as cache:
+        gateway = api.gateway(cache=cache)
+        # The first request exactly as an earlier build cached it: its text, so its cache key,
+        # is unchanged.
+        first = PageTranscription(native, webp, None, "low")
+        assert first.text() == "NATIVE TEXT LAYER:\n(none: the page has no text layer)\n"
+        gateway.run(first)
+        api.script("/responses", structured_body(page(visuals=(UNLETTERED,))))
+        start = api.request_count
+        reading = read_textless(pdf, gateway)
+        rebuilt = api.request_count
+        assert read_textless(pdf, gateway).sections == reading.sections
+
+    assert api.request_count == rebuilt
+    requested = [b["text"]["format"]["name"] for b in api.requests("/responses")[1:]]
+    assert requested == ["PageExtraction", "ObservationDraft"]
+    assert api.requests("/responses")[1]["reasoning"]["effort"] == "high"
+    assert rebuilt - start == 2
+    assert UNLETTERED.transcript in "".join(s.markdown for s in reading.sections)
 
 
 def control_block(number: int, total: int, reference: str = "HDP-52731-RP-0019") -> list[str]:
