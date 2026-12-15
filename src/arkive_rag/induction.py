@@ -2369,6 +2369,8 @@ class WriteGlossary:
 
 def _find_form(folded_text: str, form: str) -> re.Match[str] | None:
     """The first whole-word occurrence of `form` in `folded_text`; both are folded."""
+    if form not in folded_text:
+        return None
     return re.search(rf"(?<!\w){re.escape(form)}(?!\w)", folded_text)
 
 
@@ -2387,6 +2389,8 @@ def _japanese_form_match(folded_text: str, form: str) -> re.Match[str] | None:
     between two particles, or joined to a Han character, other kana, a Latin letter or a
     digit, also stays unmatched.
     """
+    if form not in folded_text:
+        return None
     for match in re.finditer(re.escape(form), folded_text):
         start, end = match.span()
         before, after = folded_text[start - 1 : start], folded_text[end : end + 1]
