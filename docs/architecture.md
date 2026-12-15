@@ -49,7 +49,7 @@ The sections below follow the data:
 | `models.py` | Domain types (readings, observation cards, facets, document roles, feedback lessons, recurring units, glossary entries, the build report, read results and the drafting packet), the provider output schemas, the shared text folding (`fold_text`, `fold_for_quote`, `heading_context`), and the `ArkiveError` hierarchy. |
 | `llm.py` | The `StructuredRequest` protocol, the provider-neutral `Tool`, the `LanguageGateway` protocol, `OpenAIGateway` (every provider call: structured Responses calls, Decisions, embeddings, the evaluation harness's agent conversations, the retry policy), `BuildCache`, `UsageMeter` with the spend limit, and `.env` loading. |
 | `compiler.py` | Reading (discovery, rendering, the transcription fidelity gate, section stitching, chunk pieces, observation cards with quote location) and binding (IDs, breadcrumbs, embeddings). `compile_corpus` composes reading, induction and binding into a `CompiledCorpus`. Its request types (`PageTranscription`, `ObserveSections`, `ConsolidateCard`) own their prompts, output schemas and reasoning efforts. |
-| `induction.py` | Induction: corpus organisation in bounded batches, type canonicalisation, facet binding, version families, feedback lessons, the glossary and the topic guide; the validate-and-retry helper `generate_checked`; support checks. Its request types (`OrganiseCorpus`, `CanonicaliseFacets`, `CanonicaliseTypes`, `PartitionVersions`, `ExtractFeedbackLessons`, `WriteGlossary`, `WriteGuide`) own their prompts, schemas and efforts. |
+| `induction.py` | Induction: corpus organisation in bounded batches, type canonicalisation, facet binding, version families, feedback lessons, the glossary and the topic guide; the validate-and-retry helper `generate_checked`; support checks. Its request types (`OrganiseCorpus`, `CanonicaliseFacets`, `SelectFacets`, `GroupFacetValues`, `CanonicaliseTypes`, `PartitionVersions`, `ExtractFeedbackLessons`, `WriteGlossary`, `WriteGuide`) own their prompts, schemas and efforts. |
 | `native_formats.py` | What a file's own structure holds, read from its bytes: Excel workbooks (`xlsx_markdown`) and HTML pages (`html_markdown`) as Markdown through Docling's spreadsheet and HTML backends, the Office archive limits (`open_office_archive`), the accepted-revision copy of a Word file (`accepted_revision_copy`), Word comments and tracked changes (`docx_asides`), and PowerPoint speaker notes, comments and chart data (`pptx_supplements`). It is the only module that imports Docling or openpyxl; `compiler` imports it inside the functions that read those formats. |
 | `passages.py` | Text passages, with no I/O: what a unit of section Markdown is (`standing_units`), what an aside (a visual transcript or an annotation) is and its removal (`without_asides`), the one GFM table parser and renderer (`split_table_cells`, `tables`, `render_table`, `abridge_tables`), word 4-gram `shingles` and `containment` with their thresholds, and which units of a corpus recur (`recurring_units`, over plain `TextDocument` records). Induction, the drafting packet and the evaluation harness all measure text with it. |
 | `snapshot.py` | The SQLite schema, the atomic writer, and `TopicSnapshot`, the read-only query surface (facet filters, hybrid search, grep, sections, pages, glossary lookup, document pages and the drafting packet). |
@@ -546,8 +546,8 @@ A document with no text raises `ConversionError`.
 runs its steps in order: organise, bind, then version families, feedback
 lessons and the glossary on one executor, then the guide. Recurring text units
 are computed in code. One executor with `--max-concurrency` workers runs the
-organisation batches, the binding questions, the version partitions, the
-lesson extractions, the glossary batches and the definition checks; each task
+organisation and canonicalisation batches, the binding questions, the version
+partitions, the lesson extractions, the glossary batches and the definition checks. Each task
 makes one provider call at a time, so the limit bounds them together. Results
 are gathered in submission order, and the first failure of any task cancels
 the tasks not yet started. Every generating step goes through
@@ -570,8 +570,8 @@ does not fit is cut with a marker, and `truncated_curator_notes` in the build
 report counts the notes no prompt shows in full. The snapshot stores every
 note verbatim. No step caps how many deliverable types a corpus has.
 
-1. **Organise** (`organise_corpus`, medium effort, then `canonicalise_facets`
-   and `canonicalise_types`, medium effort). Every citable document becomes a one-line digest:
+1. **Organise** (`organise_corpus`, medium effort, then `canonicalise_types`
+   and `canonicalise_facets`, medium effort). Every citable document becomes a one-line digest:
    `doc_id | path | format | date | observed type | title | summary |
    stated attributes`, each field cut (path 160, type 80, title 120, summary
    180 and attributes 120 characters). Digests are packed in path order into
@@ -599,38 +599,62 @@ note verbatim. No step caps how many deliverable types a corpus has.
    given twice, a folded form that names two values of one facet, and more
    than six facets.
 
-   Code then collects every distinct facet the batches proposed, without
-   dropping any, each with its binding, values, aliases, folders and the
-   number of batches that proposed it. Whenever at least one facet was
-   proposed, one canonicalisation request (`canonicalise_facets`, a single
-   batch included, so that synonyms within one batch merge too) receives the
-   curator notes and every proposal, with value descriptions cut to 200, then
-   60, then 0 characters until the proposals fit 54,000 characters
-   (`MAX_FACET_PROPOSALS_CHARS`); proposals whose values, aliases and folders
-   alone do not fit are refused with `ArkiveError`. The request merges facets
-   that filter by one property under different names (such as
-   `sensing_technology` and `monitoring_technology`) and synonymous values
-   into one canonical value with the other spellings as aliases, keeps the
-   facets curator notes ask for, and returns at most six. Its output passes
-   the same `check_facets` validation, with only the folders some proposal
-   lists as the known folders, so the request cannot introduce a corpus
-   folder no batch proposed. Folder lists render as JSON arrays, so a folder
-   name holding a separator stays one folder. No facet proposed means no request and no facets. A
-   path-bound value also answers to the
-   paths of its folders, unless a path already names a value of the facet or
-   belongs to several values.
+   **Deliverable types.** `canonicalise_types` lists every distinct document
+   or reviewed type label with its document count. Each label gets up to
+   three example titles and three titles of feedback documents reviewing it,
+   so a label used only in feedback still has context. Example counts shrink
+   to zero before the list splits at 60,000 characters (`MAX_TYPE_LABELS_CHARS`).
+   Each request returns a name, a description and the covered labels for each
+   type. `check_types` requires exactly one mapping per label and distinct
+   folded type names. The instructions keep a kind held by just one document.
 
-   One canonicalisation request then lists every distinct type label the
-   batches used, as a document type or a reviewed type, with its document
-   count, up to three example titles and up to three titles of feedback
-   documents reviewing it (so a label named only as a reviewed type shows what
-   it stands for), while the list fits 60,000 characters
-   (`MAX_TYPE_LABELS_CHARS`); a corpus whose labels alone do not
-   fit is refused with `ArkiveError`. It returns canonical types, each with a
-   name, a description and the labels it covers; every label must belong to
-   exactly one type, and two names may not fold alike. A type held by a single
-   document stays a type of its own. A corpus of one batch is canonicalised
-   all the same, so one code path serves every size.
+   Lists that exceed the single-request limit use batches of at most 160
+   items (`MAX_CANONICAL_BATCH_ITEMS`) to leave room for the model's answer.
+   Independent batches within each round run concurrently. Type batches
+   follow sorted label order. Equal folded output names share the first
+   spelling and the first non-blank description, if any. A blank description
+   alone does not trigger a rerun. If several batches reduce the number
+   of labels by at least half, another round compares the resulting names,
+   carrying forward document counts and examples. Code composes the mappings
+   back to the original labels. Otherwise the checked types stand, even if
+   there are too many distinct types to list in one request.
+
+   **Facets.** `canonicalise_facets` combines facets for the same property
+   (such as `sensing_technology` and `monitoring_technology`) and merges
+   synonymous values, keeping other spellings as aliases. It receives the
+   curator notes on every request and prioritises the requested facets. No
+   proposal means no request. When the proposals fit 54,000 characters
+   (`MAX_FACET_PROPOSALS_CHARS`), one request lists every distinct proposal
+   in first-proposal order with its batch count, binding, values, aliases and
+   folders. Value descriptions shrink from 200 to 60 to 0 characters as
+   needed. Folder lists are JSON arrays so separators in names are unambiguous.
+
+   Larger sets use two kinds of numbered lists under the same character
+   limit and 160-item batch limit. `SelectFacets` groups proposals by name
+   and binding and shows descriptions, proposal counts and sample values.
+   Each number must belong to one of at most six selected properties or be
+   explicitly omitted. Selection repeats on the winners if there were several
+   batches. A group cannot mix path and content bindings.
+
+   Before splitting a selected property's values into batches, Arkive joins
+   values when their folded names match or one value's folded alias matches
+   another's folded name. These links can form chains. An alias shared by
+   several values joins them only if it is also a value name. After joining,
+   Arkive removes any alias still claimed by more than one value.
+
+   `GroupFacetValues` receives a numbered list with sample aliases and folders.
+   Every value number must occur exactly once in the answer. Arkive attaches
+   the source names, remaining aliases and folders to each group. It repeats
+   the name matching and alias check when combining batches, since a
+   model-chosen name may match an alias in another batch.
+   A single value can use the full 54,000 characters including its `1. `
+   prefix and quotes, without the optional context. A type label or value too
+   large to list alone raises `ArkiveError` with its position and limit.
+
+   `check_facets` validates the result against the proposed folders. A
+   path-bound value also answers to its folder paths. When several paths
+   fold alike, the first sorted spelling becomes an alias if exactly one
+   value owns those folders and no value or alias already claims that form.
 2. **Bind.** A path-bound value is assigned to every document under its
    folders, curator notes included. Content-bound values are judged per
    citable document: one `bind_facets` call to the Decisions API whose

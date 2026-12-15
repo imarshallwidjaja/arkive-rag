@@ -43,8 +43,10 @@ from arkive_rag.models import (
     DocumentReading,
     DocumentRole,
     Facet,
+    FacetBinding,
     FacetCanonicalisationDraft,
     FacetDraft,
+    FacetGroupingDraft,
     FacetValue,
     FeedbackLesson,
     FeedbackLessonsDraft,
@@ -127,14 +129,17 @@ MAX_FOLDER_LIST_CHARS = 12_000
 # The type labels of one canonicalisation request, with example titles while they fit.
 MAX_TYPE_LABELS_CHARS = 60_000
 TYPE_LABEL_EXAMPLES = 3
+# Once a list overflows, leave room in the response for a name and description per item,
+# even when every item is distinct. This bounds one request, never the final vocabulary.
+MAX_CANONICAL_BATCH_ITEMS = 160
 # The outline lines of one binding question's evidence, its stated attributes, and each
 # description a binding predicate quotes.
 MAX_BINDING_OUTLINE_CHARS = 12_000
 MAX_BINDING_ATTRIBUTES_CHARS = 4_000
 MAX_BINDING_DESCRIPTION_CHARS = 300
 
-# The facet proposals of one canonicalisation request: every value, alias and folder, with
-# value descriptions cut to the first of these lengths that fits (0: no value descriptions).
+# A single request lists every value, alias and folder, with value descriptions cut to the
+# first length that fits (0: no value descriptions). Larger sets use numbered groups.
 MAX_FACET_PROPOSALS_CHARS = 54_000
 FACET_DESCRIPTION_STEPS = (200, 60, 0)
 
@@ -722,7 +727,7 @@ class BatchOrganisation:
 
 
 def check_facets(
-    drafts: Sequence[FacetDraft], folders: frozenset[str]
+    drafts: Sequence[FacetDraft | Facet], folders: frozenset[str]
 ) -> tuple[list[Facet], list[str]]:
     """Facets validated by the folded identity facet filters resolve (`fold_facet_label`).
 
@@ -832,6 +837,31 @@ def check_batch(
     return Checked.accept(BatchOrganisation(tuple(facets), roles))
 
 
+def _canonical_batches[T](
+    items: Sequence[T], line: Callable[[T, int], str], limit: int, what: str
+) -> list[tuple[T, ...]]:
+    """Measure each line at its position in the batch, including any number prefix."""
+    batches: list[tuple[T, ...]] = []
+    batch: list[T] = []
+    used = 0
+    for index, item in enumerate(items, 1):
+        size = len(line(item, len(batch) + 1))
+        if batch and (len(batch) == MAX_CANONICAL_BATCH_ITEMS or used + size > limit):
+            batches.append(tuple(batch))
+            batch = []
+            used = 0
+            size = len(line(item, 1))
+        if size > limit:
+            raise ArkiveError(
+                f"single {what} at position {index} needs {size} characters; limit is {limit}"
+            )
+        batch.append(item)
+        used += size + 1
+    if batch:
+        batches.append(tuple(batch))
+    return batches
+
+
 @dataclass(frozen=True)
 class FacetProposal:
     """One distinct facet the organisation batches proposed, exactly as checked, and how many
@@ -860,8 +890,7 @@ class FacetProposal:
 
 
 def facet_proposals(batches: Sequence[Sequence[Facet]]) -> tuple[FacetProposal, ...]:
-    """Every distinct facet of the batches, in first-proposal order, with nothing dropped: the
-    canonicalisation request sees each batch's names, bindings, values, aliases and folders."""
+    """Every distinct facet in first-proposal order, with its full values, aliases and folders."""
     counts: dict[Facet, int] = {}
     for facets in batches:
         for facet in dict.fromkeys(facets):
@@ -870,17 +899,12 @@ def facet_proposals(batches: Sequence[Sequence[Facet]]) -> tuple[FacetProposal, 
 
 
 def facet_proposal_text(proposals: Sequence[FacetProposal]) -> str:
-    """Every proposal with every value, alias and folder, with descriptions as long as fit
-    `MAX_FACET_PROPOSALS_CHARS`. Values are never left out: proposals whose values alone do not
-    fit are refused."""
+    """One request's proposals, with descriptions as long as fit."""
     for description_chars in FACET_DESCRIPTION_STEPS:
         text = "\n".join(line for p in proposals for line in p.lines(description_chars))
         if len(text) <= MAX_FACET_PROPOSALS_CHARS:
             return text
-    raise ArkiveError(
-        f"the organisation batches proposed {len(proposals)} distinct facets whose values do not"
-        f" fit one canonicalisation request of {MAX_FACET_PROPOSALS_CHARS} characters"
-    )
+    raise ArkiveError(f"facet proposal batch exceeds {MAX_FACET_PROPOSALS_CHARS} characters")
 
 
 CANONICALISE_FACETS_INSTRUCTIONS = f"""\
@@ -935,21 +959,297 @@ def check_canonical_facets(
     return Checked.accept(tuple(facets))
 
 
-def canonicalise_facets(
-    gateway: LanguageGateway, notes: str, batches: Sequence[Sequence[Facet]]
+@dataclass(frozen=True)
+class FacetCandidate:
+    """One property up for selection. Its values stay attached even across selection rounds."""
+
+    name: str
+    description: str
+    binding: FacetBinding
+    proposals: int
+    values: tuple[FacetValue, ...]
+
+    def summary(self, number: int) -> str:
+        examples = ", ".join(v.value for v in self.values[:3])
+        return (
+            f"{number}. {self.name} ({self.binding}-bound; {self.proposals} proposals):"
+            f" {one_line(self.description, 100)}; examples: {one_line(examples, 100)}"
+        )
+
+    def check_values(self, values: tuple[FacetValue, ...]) -> Checked[Facet]:
+        facet = Facet(
+            name=self.name, description=self.description, binding=self.binding, values=values
+        )
+        folders = frozenset(f for v in self.values for f in v.folders)
+        checked, errors = check_facets([facet], folders)
+        return Checked.reject(errors) if errors else Checked.accept(checked[0])
+
+
+def _grouping_text[T](
+    notes: str, items: Sequence[T], line: Callable[[T, int], str], feedback: str | None
+) -> str:
+    numbered = "\n".join(line(item, i) for i, item in enumerate(items, 1))
+    text = f"CURATOR NOTES:\n{notes}\n\n{numbered}"
+    return f"{text}\n\n{feedback}" if feedback else text
+
+
+@dataclass(frozen=True)
+class SelectFacets:
+    operation: ClassVar[str] = CanonicaliseFacets.operation
+    output: ClassVar[type[FacetGroupingDraft]] = FacetGroupingDraft
+    effort: ClassVar[Effort] = CanonicaliseFacets.effort
+    image_webp: ClassVar[None] = None
+    instructions: ClassVar[str] = f"""\
+Choose up to {MAX_FACETS} useful facets from these numbered proposals with sample values.
+The curators' notes outrank inference: keep every facet they ask for. Prefer
+properties that split documents into useful groups and have more proposals.
+Group proposals for the same property under one snake_case name and description.
+Keep path-bound and content-bound proposals separate. Give each number exactly
+once: in a group's members, or in omitted for a property you did not select.
+"""
+    notes: str
+    candidates: tuple[FacetCandidate, ...]
+    feedback: str | None = None
+
+    def text(self) -> str:
+        return _grouping_text(self.notes, self.candidates, FacetCandidate.summary, self.feedback)
+
+
+@dataclass(frozen=True)
+class GroupFacetValues:
+    operation: ClassVar[str] = CanonicaliseFacets.operation
+    output: ClassVar[type[FacetGroupingDraft]] = FacetGroupingDraft
+    effort: ClassVar[Effort] = CanonicaliseFacets.effort
+    image_webp: ClassVar[None] = None
+    instructions: ClassVar[str] = """\
+Canonicalise a batch of numbered values of the given facet.
+The curators' notes outrank inference. Give one group per distinct value with
+a canonical name and description. Merge only spellings, abbreviations and
+synonyms of the same thing. Include each number in exactly one group's members;
+omitted must be empty. Code keeps all aliases and folders of those members.
+"""
+    notes: str
+    facet: FacetCandidate
+    feedback: str | None = None
+
+    def text(self) -> str:
+        f = self.facet
+        header = f"FACET: {f.name} ({f.binding}-bound): {one_line(f.description, 200)}"
+        return f"{header}\n" + _grouping_text(self.notes, f.values, _value_line, self.feedback)
+
+
+def _value_line(value: FacetValue, number: int) -> str:
+    label = f"{number}. {value.value!r}"
+    context = [one_line(value.description, 100)]
+    if value.aliases:
+        context.append(f"example aliases: {one_line(repr(value.aliases[:3]), 80)}")
+    if value.folders:
+        context.append(f"example folder: {one_line(repr(value.folders[0]), 80)}")
+    line = f"{label} | {'; '.join(context)}"
+    return line if len(line) <= MAX_FACET_PROPOSALS_CHARS else label
+
+
+def _group_rejections(draft: FacetGroupingDraft, count: int) -> list[str]:
+    numbers = [i for group in draft.groups for i in group.members] + draft.omitted
+    errors = []
+    if sorted(numbers) != list(range(1, count + 1)):
+        errors.append(f"give each number from 1 to {count} exactly once")
+    for group in draft.groups:
+        if not group.members:
+            errors.append(f"group {group.name!r} has no members")
+        if not group.name.strip() or not group.description.strip():
+            errors.append("every group needs a name and description")
+    return errors
+
+
+def _check_selection(
+    draft: FacetGroupingDraft, candidates: tuple[FacetCandidate, ...]
+) -> Checked[list[FacetCandidate]]:
+    errors = _group_rejections(draft, len(candidates))
+    if len(draft.groups) > MAX_FACETS:
+        errors.append(f"give at most {MAX_FACETS} facets")
+    if errors:
+        return Checked.reject(errors)
+    selected: list[FacetCandidate] = []
+    for group in draft.groups:
+        members = [candidates[i - 1] for i in sorted(group.members)]
+        if not _FACET_NAME.fullmatch(group.name) or any(c.name == group.name for c in selected):
+            errors.append(f"give facet {group.name!r} a unique snake_case name")
+        if len({m.binding for m in members}) > 1:
+            errors.append(f"facet {group.name!r} mixes path-bound and content-bound proposals")
+        selected.append(
+            FacetCandidate(
+                group.name,
+                group.description,
+                members[0].binding,
+                sum(m.proposals for m in members),
+                tuple(v for m in members for v in m.values),
+            )
+        )
+    return Checked.reject(errors) if errors else Checked.accept(selected)
+
+
+def _select_facets(
+    gateway: LanguageGateway,
+    notes: str,
+    proposals: Sequence[FacetProposal],
+    pool: InductionExecutor,
+) -> list[FacetCandidate]:
+    by_property: dict[tuple[str, FacetBinding], list[FacetProposal]] = {}
+    for p in proposals:
+        by_property.setdefault((p.facet.name, p.facet.binding), []).append(p)
+    candidates = [
+        FacetCandidate(
+            name,
+            group[0].facet.description,
+            binding,
+            sum(p.batches for p in group),
+            tuple(v for p in group for v in p.facet.values),
+        )
+        for (name, binding), group in by_property.items()
+    ]
+
+    def select(batch: tuple[FacetCandidate, ...]) -> list[FacetCandidate]:
+        return generate_checked(
+            "facet selection",
+            lambda feedback: gateway.run(SelectFacets(notes, batch, feedback)),
+            lambda draft: _check_selection(draft, batch),
+        )
+
+    # Summaries are bounded independently of value count. Each full batch shrinks to at
+    # most MAX_FACETS, so even a distinct property per document reaches a final selection.
+    while candidates:
+        batches = _canonical_batches(
+            candidates, FacetCandidate.summary, MAX_FACET_PROPOSALS_CHARS, "facet summary"
+        )
+        candidates = [c for selected in pool.map(select, batches) for c in selected]
+        if len(batches) == 1:
+            break
+    return candidates
+
+
+def _merged_value(name: str, description: str, values: Sequence[FacetValue]) -> FacetValue:
+    aliases = {a for v in values for a in (v.value, *v.aliases) if a != name}
+    return FacetValue(
+        value=name,
+        description=description,
+        aliases=tuple(sorted(aliases)),
+        folders=tuple(sorted({f for v in values for f in v.folders})),
+    )
+
+
+def _distinct_values(values: Sequence[FacetValue]) -> tuple[FacetValue, ...]:
+    """Join matching names and aliases that name a value. A shared alias alone is ambiguous."""
+    parent = list(range(len(values)))
+
+    def root(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    names = {fold_facet_label(v.value): i for i, v in enumerate(values)}
+    for i, value in enumerate(values):
+        for form in (value.value, *value.aliases):
+            owner = names.get(fold_facet_label(form))
+            if owner is not None:
+                parent[root(i)] = root(owner)
+
+    grouped: dict[int, list[FacetValue]] = {}
+    for i, value in enumerate(values):
+        grouped.setdefault(root(i), []).append(value)
+    merged = [_merged_value(v[0].value, v[0].description, v) for v in grouped.values()]
+
+    # Count each folded alias once per surviving value, even if several spellings joined.
+    claims: Counter[str] = Counter()
+    for value in merged:
+        claims.update({fold_facet_label(a) for a in value.aliases})
+    for i, value in enumerate(merged):
+        aliases = tuple(a for a in value.aliases if claims[fold_facet_label(a)] == 1)
+        if aliases != value.aliases:
+            merged[i] = value.model_copy(update={"aliases": aliases})
+    return tuple(merged)
+
+
+def _check_value_groups(draft: FacetGroupingDraft, facet: FacetCandidate) -> Checked[Facet]:
+    errors = _group_rejections(draft, len(facet.values))
+    if draft.omitted:
+        errors.append("a selected facet must keep every value; leave omitted empty")
+    if errors:
+        return Checked.reject(errors)
+    return facet.check_values(
+        tuple(
+            _merged_value(g.name.strip(), g.description, [facet.values[i - 1] for i in g.members])
+            for g in draft.groups
+        )
+    )
+
+
+def _canonical_values(
+    gateway: LanguageGateway,
+    notes: str,
+    selected: Sequence[FacetCandidate],
+    pool: InductionExecutor,
 ) -> tuple[Facet, ...]:
-    """One facet set from every batch's proposals: one request whenever any batch proposed a
-    facet, a single batch included, so synonyms within one batch merge too. A canonical value
-    may list only folders some proposal lists."""
+    def merge(candidate: FacetCandidate) -> Facet:
+        return generate_checked(
+            f"canonicalisation of facet {candidate.name!r}",
+            lambda feedback: gateway.run(GroupFacetValues(notes, candidate, feedback)),
+            lambda draft: _check_value_groups(draft, candidate),
+        )
+
+    candidates: list[FacetCandidate] = []
+    for facet in selected:
+        batches = _canonical_batches(
+            _distinct_values(facet.values),
+            _value_line,
+            MAX_FACET_PROPOSALS_CHARS,
+            f"value of facet {facet.name!r}",
+        )
+        candidates.extend(replace(facet, values=batch) for batch in batches)
+
+    parts: dict[str, list[Facet]] = {f.name: [] for f in selected}
+    for part in pool.map(merge, candidates):
+        parts[part.name].append(part)
+    combined = []
+    for facet in selected:
+        group = parts[facet.name]
+        if len(group) == 1:
+            combined.append(group[0])
+            continue
+        # A new canonical name can link to an alias in another batch.
+        values = _distinct_values([v for part in group for v in part.values])
+        checked = facet.check_values(values)
+        if checked.rejections:
+            raise RejectedOutputError(f"combined facet groups: {'; '.join(checked.rejections)}")
+        combined.append(_complete(checked))
+    return tuple(combined)
+
+
+def canonicalise_facets(
+    gateway: LanguageGateway,
+    notes: str,
+    batches: Sequence[Sequence[Facet]],
+    pool: InductionExecutor,
+) -> tuple[Facet, ...]:
+    """Use the full proposals when they fit. Otherwise select properties before grouping
+    their values, so the model never has to copy an unbounded folder or alias list."""
     proposals = facet_proposals(batches)
     if not proposals:
         return ()
-    proposed_folders = frozenset(f for p in proposals for v in p.facet.values for f in v.folders)
-    facets = generate_checked(
-        "facet canonicalisation",
-        lambda feedback: gateway.run(CanonicaliseFacets(notes, proposals, feedback)),
-        lambda draft: check_canonical_facets(draft, proposed_folders),
-    )
+    minimum = sum(len(line) + 1 for p in proposals for line in p.lines(0)) - 1
+    if minimum <= MAX_FACET_PROPOSALS_CHARS:
+        proposed_folders = frozenset(
+            f for p in proposals for v in p.facet.values for f in v.folders
+        )
+        facets = generate_checked(
+            "facet canonicalisation",
+            lambda feedback: gateway.run(CanonicaliseFacets(notes, proposals, feedback)),
+            lambda draft: check_canonical_facets(draft, proposed_folders),
+        )
+    else:
+        selected = _select_facets(gateway, notes, proposals, pool)
+        facets = _canonical_values(gateway, notes, selected, pool)
     return tuple(map(with_folder_aliases, facets))
 
 
@@ -987,17 +1287,28 @@ class TypeLabel:
         )
 
 
+def _type_labels(labels: Iterable[TypeLabel]) -> tuple[TypeLabel, ...]:
+    """One line per folded label, keeping the first spelling and examples in input order."""
+    merged: dict[str, TypeLabel] = {}
+    for label in labels:
+        key = fold_facet_label(label.label)
+        prior = merged.get(key, TypeLabel(label.label, 0, ()))
+        merged[key] = TypeLabel(
+            prior.label,
+            prior.documents + label.documents,
+            (*prior.examples, *label.examples)[:TYPE_LABEL_EXAMPLES],
+            (*prior.reviewed_in, *label.reviewed_in)[:TYPE_LABEL_EXAMPLES],
+        )
+    return tuple(sorted(merged.values(), key=lambda t: (fold_text(t.label), t.label)))
+
+
 def type_label_text(labels: Sequence[TypeLabel]) -> str:
-    """Every label, with as many example titles as fit `MAX_TYPE_LABELS_CHARS`. Labels are never
-    left out: a collection whose labels alone do not fit is refused."""
+    """One batch of labels, with as many example titles as fit `MAX_TYPE_LABELS_CHARS`."""
     for examples in range(TYPE_LABEL_EXAMPLES, -1, -1):
         text = "\n".join(label.line(examples) for label in labels)
         if len(text) <= MAX_TYPE_LABELS_CHARS:
             return text
-    raise ArkiveError(
-        f"the organisation batches proposed {len(labels)} distinct deliverable type labels,"
-        f" more than one canonicalisation request of {MAX_TYPE_LABELS_CHARS} characters can list"
-    )
+    raise ArkiveError(f"type label batch exceeds {MAX_TYPE_LABELS_CHARS} characters")
 
 
 @dataclass(frozen=True)
@@ -1060,6 +1371,48 @@ def check_types(
     )
 
 
+def canonicalise_types(
+    gateway: LanguageGateway, proposed: Iterable[TypeLabel], pool: InductionExecutor
+) -> TypeCanon:
+    """Keep the single request when it fits. Beyond it, merge equal canonical names across
+    batches, carrying the original labels through every round. Only a reduction by at least
+    half earns another round: distinct kinds need never converge to one prompt."""
+
+    def run(batch: tuple[TypeLabel, ...]) -> TypeCanon:
+        return generate_checked(
+            "deliverable type canonicalisation",
+            lambda feedback: gateway.run(CanonicaliseTypes(batch, feedback)),
+            lambda draft: check_types(draft, batch),
+        )
+
+    labels = _type_labels(proposed)
+    if not labels:
+        return TypeCanon((), {})
+    if sum(len(t.line(0)) + 1 for t in labels) <= MAX_TYPE_LABELS_CHARS + 1:
+        return run(labels)
+
+    original = {fold_facet_label(t.label): t.label for t in labels}
+    while True:
+        batches = _canonical_batches(
+            labels, lambda t, _: t.line(0), MAX_TYPE_LABELS_CHARS, "deliverable type label"
+        )
+        types: dict[str, DeliverableType] = {}
+        names: dict[str, str] = {}
+        for canon in pool.map(run, batches):
+            for dtype in canon.types:
+                key = fold_facet_label(dtype.name)
+                first = types.setdefault(key, dtype)
+                if not first.description and dtype.description:
+                    types[key] = first.model_copy(update={"description": dtype.description})
+            for key, name in canon.canonical.items():
+                names[key] = types[fold_facet_label(name)].name
+        original = {label: names[fold_facet_label(name)] for label, name in original.items()}
+        if len(batches) == 1 or len(types) * 2 > len(labels):
+            ordered = tuple(sorted(types.values(), key=lambda t: (fold_text(t.name), t.name)))
+            return TypeCanon(ordered, original)
+        labels = _type_labels(replace(t, label=names[fold_facet_label(t.label)]) for t in labels)
+
+
 @dataclass(frozen=True)
 class Organisation:
     facets: tuple[Facet, ...]
@@ -1114,34 +1467,16 @@ def organise(
 
     proposals = pool.map(organise_batch, list(enumerate(batches, start=1)))
     roles = {doc_id: role for p in proposals for doc_id, role in p.roles.items()}
-    labels: dict[str, TypeLabel] = {}
-    for doc in view.citable:
-        role = roles[doc.doc_id]
-        for label in (role.deliverable_type, *role.feedback_for_types):
-            labels.setdefault(fold_facet_label(label), TypeLabel(label, 0, ()))
-        for label in role.feedback_for_types:
-            reviewed = labels[fold_facet_label(label)]
-            labels[fold_facet_label(label)] = replace(
-                reviewed,
-                reviewed_in=(*reviewed.reviewed_in, doc.reading.card.title)[:TYPE_LABEL_EXAMPLES],
-            )
-        key = fold_facet_label(role.deliverable_type)
-        prior = labels[key]
-        labels[key] = replace(
-            prior,
-            documents=prior.documents + 1,
-            examples=(*prior.examples, doc.reading.card.title)[:TYPE_LABEL_EXAMPLES],
-        )
-    ordered = tuple(sorted(labels.values(), key=lambda t: (fold_text(t.label), t.label)))
-    canon = (
-        generate_checked(
-            "deliverable type canonicalisation",
-            lambda feedback: gateway.run(CanonicaliseTypes(ordered, feedback)),
-            lambda draft: check_types(draft, ordered),
-        )
-        if ordered
-        else TypeCanon((), {})
-    )
+
+    def labels() -> Iterable[TypeLabel]:
+        for doc in view.citable:
+            role = roles[doc.doc_id]
+            title = doc.reading.card.title
+            yield TypeLabel(role.deliverable_type, 1, (title,))
+            for label in role.feedback_for_types:
+                yield TypeLabel(label, 0, (), (title,))
+
+    canon = canonicalise_types(gateway, labels(), pool)
 
     def canonical(label: str) -> str:
         return canon.canonical[fold_facet_label(label)]
@@ -1154,7 +1489,7 @@ def organise(
         )
         for doc_id, role in roles.items()
     }
-    facets = canonicalise_facets(gateway, shown_notes.text, [p.facets for p in proposals])
+    facets = canonicalise_facets(gateway, shown_notes.text, [p.facets for p in proposals], pool)
     return Organisation(
         facets,
         canon.types,
@@ -1169,14 +1504,16 @@ def with_folder_aliases(facet: Facet) -> Facet:
     if facet.binding != "path":
         return facet
     claimed = {fold_facet_label(f) for v in facet.values for f in (v.value, *v.aliases)}
-    owners = Counter(fold_facet_label(f) for v in facet.values for f in v.folders)
-    values = []
+    paths = []
     for value in facet.values:
-        added = {
-            f
-            for f in value.folders
-            if fold_facet_label(f) not in claimed and owners[fold_facet_label(f)] == 1
-        }
+        spellings: dict[str, str] = {}
+        for folder in sorted(value.folders):
+            spellings.setdefault(fold_facet_label(folder), folder)
+        paths.append(spellings)
+    owners = Counter(key for spellings in paths for key in spellings)
+    values = []
+    for value, spellings in zip(facet.values, paths, strict=True):
+        added = {f for key, f in spellings.items() if key not in claimed and owners[key] == 1}
         values.append(value.model_copy(update={"aliases": tuple(sorted({*value.aliases, *added}))}))
     return facet.model_copy(update={"values": tuple(values)})
 

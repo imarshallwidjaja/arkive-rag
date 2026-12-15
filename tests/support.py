@@ -32,8 +32,10 @@ from arkive_rag.induction import (
     CanonicaliseFacets,
     CanonicaliseTypes,
     ExtractFeedbackLessons,
+    GroupFacetValues,
     OrganiseCorpus,
     PartitionVersions,
+    SelectFacets,
     WriteGlossary,
     WriteGuide,
 )
@@ -43,6 +45,8 @@ from arkive_rag.models import (
     DocumentRoleDraft,
     FacetCanonicalisationDraft,
     FacetDraft,
+    FacetGroupDraft,
+    FacetGroupingDraft,
     FacetValueDraft,
     FeedbackLessonDraft,
     FeedbackLessonsDraft,
@@ -168,6 +172,18 @@ def canonicalise_facets(request: CanonicaliseFacets) -> FacetCanonicalisationDra
     return FacetCanonicalisationDraft(facets=list(merged.values())[:MAX_FACETS])
 
 
+def select_facets(request: SelectFacets) -> FacetGroupingDraft:
+    """As in canonicalise_facets, keep the first binding of the first MAX_FACETS names."""
+    selected: dict[str, FacetGroupDraft] = {}
+    omitted = []
+    for i, c in enumerate(request.candidates, 1):
+        if c.name in selected or len(selected) == MAX_FACETS:
+            omitted.append(i)
+        else:
+            selected[c.name] = FacetGroupDraft(name=c.name, description=c.description, members=[i])
+    return FacetGroupingDraft(groups=list(selected.values()), omitted=omitted)
+
+
 class FakeGateway:
     """A `LanguageGateway` that answers every compiler request type deterministically.
 
@@ -177,8 +193,9 @@ class FakeGateway:
     `Folders: <name>` line in a root curator note, else `project`), one content-bound facet per
     attribute with two or more values, gives each document its observed type, and makes a
     document whose type says "review" feedback for the batch's other types. Canonicalisation
-    keeps every label as its own type. Facet canonicalisation is `canonicalise_facets` and
-    version partition `partition_versions`. Feedback lessons are the `Reviewer:` lines.
+    keeps every label as its own type. Facet selection keeps the first `MAX_FACETS` names
+    and values merge by folded name. Version partition uses `partition_versions`. Feedback
+    lessons are the `Reviewer:` lines.
     `judge` answers 0.9 when every double-quoted span of a predicate occurs in the evidence,
     else 0.1.
 
@@ -264,6 +281,16 @@ class FakeGateway:
                 )
             case CanonicaliseFacets():
                 return self._pop(self.facets_script) or canonicalise_facets(request)
+            case SelectFacets():
+                return select_facets(request)
+            case GroupFacetValues(facet=facet):
+                return FacetGroupingDraft(
+                    groups=[
+                        FacetGroupDraft(name=v.value, description=v.description, members=[i])
+                        for i, v in enumerate(facet.values, 1)
+                    ],
+                    omitted=[],
+                )
             case PartitionVersions():
                 return self._pop(self.versions_script) or partition_versions(request)
             case ExtractFeedbackLessons(sections=sections):

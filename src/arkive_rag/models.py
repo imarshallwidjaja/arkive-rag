@@ -301,6 +301,19 @@ class FacetCanonicalisationDraft(_Frozen):
     facets: list[FacetDraft]
 
 
+class FacetGroupDraft(_Frozen):
+    name: str
+    description: str
+    members: list[int]
+
+
+class FacetGroupingDraft(_Frozen):
+    """A partition of numbered proposals. Only whole facets may be set aside."""
+
+    groups: list[FacetGroupDraft]
+    omitted: list[int]
+
+
 class ProposedVersionFamily(_Frozen):
     """Documents of one candidate component that are versions of one deliverable, and the
     member that supersedes every other one, or None when no member clearly does."""

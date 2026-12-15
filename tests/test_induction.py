@@ -59,6 +59,8 @@ from arkive_rag.models import (
     Facet,
     FacetCanonicalisationDraft,
     FacetDraft,
+    FacetGroupDraft,
+    FacetGroupingDraft,
     FacetValue,
     FacetValueDraft,
     FeedbackLessonDraft,
@@ -523,6 +525,135 @@ def facet_value(name: str, *aliases: str, folders: Sequence[str] = ()) -> FacetV
     return FacetValue(value=name, description=name, aliases=aliases, folders=tuple(folders))
 
 
+def test_small_canonicalisation_requests_keep_their_cache_inputs() -> None:
+    # A previously accepted response may have a blank description. It needs no paid rerun.
+    cached = TypeCanonicalisationDraft(
+        types=[
+            CanonicalTypeDraft(name="Memo", description="", labels=["memo"]),
+            CanonicalTypeDraft(name="Review", description="A review.", labels=["review"]),
+        ]
+    )
+    gateway = FakeGateway(types_script=[cached])
+    view = view_of(
+        ("a.md", reading(["A"], title="A", deliverable_type="memo")),
+        ("b.md", reading(["B"], title="B", deliverable_type="review")),
+    )
+    with InductionExecutor(1) as pool:
+        induction.organise(gateway, view, [], pool)
+        induction.canonicalise_facets(gateway, "Keep project.", [[PROJECT], [PROJECT]], pool)
+
+    (types,) = gateway.of_type(CanonicaliseTypes)
+    assert types.text() == (
+        "TYPE LABELS:\n- memo (1 document(s); e.g. A; reviewed in B)\n"
+        "- review (1 document(s); e.g. B)"
+    )
+    (facets,) = gateway.of_type(CanonicaliseFacets)
+    assert facets.text() == (
+        "CURATOR NOTES:\nKeep project.\n\nPROPOSED FACETS:\n"
+        "- facet project (path-bound; proposed by 2 batch(es)): Project folder.\n"
+        "  - value 'Harbour' | Harbour | folders: [\"p1\"]\n"
+        "  - value 'Estuary' | Estuary | folders: [\"p2\"]"
+    )
+
+
+def test_thousands_of_distinct_types_survive_bounded_canonicalisation() -> None:
+    labels = [f"Single document kind {n:04d}" for n in range(4_000)]
+    view = view_of(
+        *((f"{i:04d}.md", reading(["A"], deliverable_type=t)) for i, t in enumerate(labels))
+    )
+    gateway = FakeGateway()
+    with InductionExecutor(2) as pool:
+        result = induction.organise(gateway, view, [], pool)
+
+    requests = gateway.of_type(CanonicaliseTypes)
+    assert len(requests) > 1
+    assert sorted(t.label for r in requests for t in r.labels) == labels
+    for request in requests:
+        assert len(request.labels) <= 160
+        assert len(request.text().removeprefix("TYPE LABELS:\n")) <= induction.MAX_TYPE_LABELS_CHARS
+        assert prompt_chars(request) <= MAX_PROMPT_CHARS
+    assert [t.name for t in result.deliverable_types] == labels
+    assert all(t.description for t in result.deliverable_types)
+    assert [result.roles[d.doc_id].deliverable_type for d in view.citable] == labels
+
+
+def test_a_single_oversized_type_label_fails_before_canonicalisation() -> None:
+    gateway = FakeGateway()
+    view = view_of(("a.md", reading(["A"], deliverable_type="x" * 60_000)))
+    with (
+        InductionExecutor(1) as pool,
+        pytest.raises(ArkiveError, match=r"single deliverable type label.*60000"),
+    ):
+        induction.organise(gateway, view, [], pool)
+    assert not gateway.of_type(CanonicaliseTypes)
+
+
+def test_type_merges_compose_across_batches_including_reviewed_only_labels() -> None:
+    class Synonyms(TimedGateway):
+        def answer(self, request: object) -> BaseModel:
+            if not isinstance(request, CanonicaliseTypes):
+                return super().answer(request)
+            groups: dict[str, list[str]] = {}
+            for label in request.labels:
+                if label.label.startswith("form "):
+                    name = "Form" if request.labels[0].label == "form 0000" else "FORM"
+                elif label.label.startswith("sheet "):
+                    name = "Sheet"
+                elif label.label == "Form":
+                    name = "Registration"
+                else:
+                    name = "Worksheet"
+                groups.setdefault(name, []).append(label.label)
+            return TypeCanonicalisationDraft(
+                types=[
+                    CanonicalTypeDraft(name=k, description=f"A {k}.", labels=v)
+                    for k, v in groups.items()
+                ]
+            )
+
+    labels = tuple(
+        [TypeLabel(f"form {i:04d}", 1, ("Title",)) for i in range(2_000)]
+        + [TypeLabel(f"sheet {i:04d}", 0, (), ("Review",)) for i in range(1_000)]
+    )
+    gateway = Synonyms()
+    with InductionExecutor(2) as pool:
+        result = induction.canonicalise_types(gateway, labels, pool)
+    assert gateway.peak == 2
+    assert result.canonical == {
+        **{f"form {i:04d}": "Registration" for i in range(2_000)},
+        **{f"sheet {i:04d}": "Worksheet" for i in range(1_000)},
+    }
+    assert [(t.name, t.description) for t in result.types] == [
+        ("Registration", "A Registration."),
+        ("Worksheet", "A Worksheet."),
+    ]
+    form, sheet = gateway.of_type(CanonicaliseTypes)[-1].labels
+    assert form.documents == 2_000 and form.examples[0] == "Title"
+    assert sheet.documents == 0 and sheet.reviewed_in[0] == "Review"
+
+
+def test_types_share_the_first_spelling_and_first_nonblank_description() -> None:
+    # Each label needs a separate request even without examples.
+    labels = [TypeLabel(c * 30_000, 1, ()) for c in "abc"]
+    gateway = FakeGateway(
+        types_script=[
+            TypeCanonicalisationDraft(
+                types=[CanonicalTypeDraft(name=name, description=description, labels=[label.label])]
+            )
+            for label, (name, description) in zip(
+                labels, [("Memo", ""), ("MEMO", "A memo."), ("Plan", "A plan.")], strict=True
+            )
+        ]
+    )
+    with InductionExecutor(1) as pool:
+        result = induction.canonicalise_types(gateway, labels, pool)
+    assert [(t.name, t.description) for t in result.types] == [
+        ("Memo", "A memo."),
+        ("Plan", "A plan."),
+    ]
+    assert result.canonical[labels[1].label] == "Memo"
+
+
 SENSING = content_facet(
     "sensing_technology", facet_value("Fibre optic", "FO"), facet_value("Vibrating wire")
 )
@@ -574,9 +705,10 @@ def test_synonymous_facets_of_several_batches_canonicalise_into_one_with_folder_
     gateway = FakeGateway(facets_script=[MERGED_TECHNOLOGY])
     notes = "### AGENTS.md\nFilter by monitoring technology."
 
-    facets = induction.canonicalise_facets(
-        gateway, notes, [[SENSING, PROJECT], [MONITORING, PROJECT]]
-    )
+    with InductionExecutor(1) as pool:
+        facets = induction.canonicalise_facets(
+            gateway, notes, [[SENSING, PROJECT], [MONITORING, PROJECT]], pool
+        )
 
     (request,) = gateway.of_type(CanonicaliseFacets)
     assert request.notes == notes and "CURATOR NOTES:\n### AGENTS.md" in request.text()
@@ -621,8 +753,8 @@ def test_invalid_facet_canonicalisation_is_rerun_once_then_raises() -> None:
     )
     gateway = FakeGateway(facets_script=[invalid, invalid])
 
-    with pytest.raises(RejectedOutputError) as raised:
-        induction.canonicalise_facets(gateway, "(none)", [[SENSING], [MONITORING, PROJECT]])
+    with InductionExecutor(1) as pool, pytest.raises(RejectedOutputError) as raised:
+        induction.canonicalise_facets(gateway, "(none)", [[SENSING], [MONITORING, PROJECT]], pool)
 
     message = str(raised.value)
     assert "facet canonicalisation still rejected after one rerun" in message
@@ -648,8 +780,11 @@ def test_facet_canonicalisation_may_use_only_folders_the_proposals_list() -> Non
     )
     gateway = FakeGateway(facets_script=[invented, invented])
 
-    with pytest.raises(RejectedOutputError, match="unknown folder 'p3'"):
-        induction.canonicalise_facets(gateway, "(none)", [[PROJECT]])
+    with (
+        InductionExecutor(1) as pool,
+        pytest.raises(RejectedOutputError, match="unknown folder 'p3'"),
+    ):
+        induction.canonicalise_facets(gateway, "(none)", [[PROJECT]], pool)
 
     # Folder lists render as JSON, so a folder name holding the separator stays one folder.
     joined = Facet(
@@ -668,23 +803,83 @@ def test_facets_are_canonicalised_for_one_batch_and_skipped_when_none_is_propose
     gateway = FakeGateway()
     corpus = compile_files(tmp_path, BATHYMETRY_CORPUS, gateway)
 
-    # One batch still sends its facets through the one canonicalisation path.
+    # Even a single batch gets a chance to merge synonymous facets.
     (request,) = gateway.of_type(CanonicaliseFacets)
     assert [p.facet.name for p in request.proposals] == ["project", "client"]
     assert [f.name for f in corpus.facets] == ["project", "client"]
     silent = FakeGateway()
-    assert induction.canonicalise_facets(silent, "(none)", [[], []]) == ()
+    with InductionExecutor(1) as pool:
+        assert induction.canonicalise_facets(silent, "(none)", [[], []], pool) == ()
     assert silent.calls == []
 
 
-def test_facet_proposals_whose_values_do_not_fit_one_request_are_refused() -> None:
-    wide = content_facet(
-        "client", *(facet_value(f"Client {n} " + "name " * 20) for n in range(1_000))
-    )
-    huge = induction.facet_proposals([[wide]])
+def test_large_facet_lists_keep_every_value_alias_and_folder() -> None:
+    folders = [f"collection/item/{i:05d}" for i in range(25_000)]
+    batches = [
+        [
+            PROJECT.model_copy(
+                update={
+                    "values": (
+                        facet_value("Harbour", f"H{i}", folders=folders[i : i + 50]),
+                        facet_value("Estuary", folders=["p2"]),
+                    )
+                }
+            ),
+            content_facet("client", facet_value(f"Client {i}", f"C{i}")),
+        ]
+        for i in range(0, len(folders), 50)
+    ]
+    notes = "Keep project and client.".ljust(MAX_CURATOR_NOTES_PROMPT_CHARS)
+    gateway = TimedGateway()
+    with InductionExecutor(2) as pool:
+        project, client = induction.canonicalise_facets(gateway, notes, batches, pool)
 
-    with pytest.raises(ArkiveError, match="do not fit one canonicalisation request"):
-        induction.facet_proposal_text(huge)
+    assert gateway.peak == 2
+    assert (project.binding, client.binding) == ("path", "content")
+    harbour, estuary = project.values
+    assert list(harbour.folders) == folders
+    assert set(harbour.aliases) == {*folders, *(f"H{i}" for i in range(0, len(folders), 50))}
+    assert estuary.folders == estuary.aliases == ("p2",)
+    assert {v.value: v.aliases for v in client.values} == {
+        f"Client {i}": (f"C{i}",) for i in range(0, len(folders), 50)
+    }
+    assert len(gateway.requests) > 1
+    for request in gateway.requests:
+        assert isinstance(request, induction.SelectFacets | induction.GroupFacetValues)
+        if isinstance(request, induction.GroupFacetValues):
+            assert len(request.facet.values) <= 160
+        assert notes in request.text()
+        assert prompt_chars(request) <= MAX_PROMPT_CHARS
+        assert len(request.text().split("\n\n", 1)[1]) <= induction.MAX_FACET_PROPOSALS_CHARS
+
+
+def test_repeated_facet_selection_stays_bounded_and_deterministic() -> None:
+    batches = [
+        [content_facet(f"property_{i}", facet_value(f"Value {i}", "A" * 60))] for i in range(600)
+    ]
+    first, second = FakeGateway(), TimedGateway()
+    with InductionExecutor(1) as serial, InductionExecutor(2) as concurrent:
+        facets = induction.canonicalise_facets(first, "(none)", batches, serial)
+        assert induction.canonicalise_facets(second, "(none)", batches, concurrent) == facets
+    assert len(facets) == induction.MAX_FACETS
+    assert second.peak == 2
+    requests = first.of_type(induction.SelectFacets)
+    assert len(requests) > 1
+    assert max(len(r.candidates) for r in requests) <= 160
+    again = second.of_type(induction.SelectFacets)
+    assert sorted(r.text() for r in requests) == sorted(r.text() for r in again)
+    assert max(prompt_chars(r) for r in requests) <= MAX_PROMPT_CHARS
+
+
+def test_one_wide_facet_keeps_all_values_and_shrinks_descriptions_first() -> None:
+    wide = content_facet(
+        "client", *(facet_value(f"Client {n} " + "name " * 20 + "Ltd") for n in range(1_000))
+    )
+    gateway = FakeGateway()
+    with InductionExecutor(2) as pool:
+        (facet,) = induction.canonicalise_facets(gateway, "(none)", [[wide]], pool)
+    assert [v.value for v in facet.values] == [v.value for v in wide.values]
+    assert max(prompt_chars(r) for r in gateway.requests) <= MAX_PROMPT_CHARS
     # Value descriptions shrink before any value is left out.
     described = content_facet(
         "client",
@@ -695,6 +890,150 @@ def test_facet_proposals_whose_values_do_not_fit_one_request_are_refused() -> No
     )
     text = induction.facet_proposal_text(induction.facet_proposals([[described]]))
     assert len(text) <= induction.MAX_FACET_PROPOSALS_CHARS and text.count("value 'C") == 300
+
+
+def test_a_numbered_value_can_fill_one_request_but_not_exceed_it() -> None:
+    name = "x" * (induction.MAX_FACET_PROPOSALS_CHARS - len("1. ''"))
+    gateway = FakeGateway()
+    wide = content_facet("client", facet_value("First"), facet_value(name))
+    with InductionExecutor(1) as pool:
+        (facet,) = induction.canonicalise_facets(gateway, "(none)", [[wide]], pool)
+    assert [v.value for v in facet.values] == ["First", name]
+    assert any(
+        r.text().endswith(f"1. '{name}'") for r in gateway.of_type(induction.GroupFacetValues)
+    )
+    too_wide = content_facet("client", facet_value(name + "x"))
+    with (
+        InductionExecutor(1) as pool,
+        pytest.raises(ArkiveError, match=r"single value of facet 'client'.*54001.*54000"),
+    ):
+        induction.canonicalise_facets(gateway, "(none)", [[too_wide]], pool)
+
+
+def test_alias_links_survive_value_batch_boundaries_in_both_orders() -> None:
+    first = content_facet("client", facet_value("Acme Corporation", "Acme"))
+    middle = content_facet("client", *(facet_value(f"Client {i}") for i in range(3_000)))
+    last = content_facet("client", facet_value("Acme", "acme limited", "AC"))
+    linked = content_facet("client", facet_value("Acme Limited", "ac"))
+    for batches in ([[first], [middle], [last], [linked]], [[linked], [last], [middle], [first]]):
+        gateway = FakeGateway()
+        with InductionExecutor(2) as pool:
+            (facet,) = induction.canonicalise_facets(gateway, "(none)", batches, pool)
+        assert len(facet.values) == 3_001
+        (acme,) = [v for v in facet.values if v.value.startswith("Acme")]
+        assert {acme.value, *acme.aliases} == {"Acme Corporation", "Acme", "AC", "Acme Limited"}
+        requests = gateway.of_type(induction.GroupFacetValues)
+        assert sum(len(r.facet.values) for r in requests) == 3_001
+
+
+def test_shared_abbreviation_is_removed_before_grouping_distinct_values() -> None:
+    first = content_facet("regulator", facet_value("EPA Victoria", "EPA", "EPA Vic"))
+    second = content_facet("regulator", facet_value("EPA Western Australia", "epa", "EPA WA"))
+    others = content_facet("regulator", *(facet_value(f"Regulator {n}") for n in range(2_500)))
+    gateway = FakeGateway()
+    with InductionExecutor(2) as pool:
+        (facet,) = induction.canonicalise_facets(
+            gateway, "(none)", [[first], [others], [second]], pool
+        )
+
+    expected = {"EPA Victoria": ("EPA Vic",), "EPA Western Australia": ("EPA WA",)}
+    proposed = [v for r in gateway.of_type(induction.GroupFacetValues) for v in r.facet.values]
+    for values in (proposed, facet.values):
+        assert {v.value: v.aliases for v in values if v.value.startswith("EPA")} == expected
+
+
+def test_a_chain_of_shared_aliases_does_not_merge_unrelated_values() -> None:
+    batches = [
+        [content_facet("region", facet_value("Washington", "WA"))],
+        [content_facet("region", facet_value("Western Australia", "WA", "West"))],
+        [content_facet("region", facet_value("West Coast", "west", "WC"))],
+        [content_facet("region", *(facet_value(f"Region {i}") for i in range(2_500)))],
+    ]
+    with InductionExecutor(2) as pool:
+        (facet,) = induction.canonicalise_facets(FakeGateway(), "(none)", batches, pool)
+    assert [(v.value, v.aliases) for v in facet.values[:3]] == [
+        ("Washington", ()),
+        ("Western Australia", ()),
+        ("West Coast", ("WC",)),
+    ]
+
+
+def test_a_model_chosen_value_merges_with_an_alias_from_another_batch() -> None:
+    class Rename(FakeGateway):
+        def answer(self, request: object) -> BaseModel:
+            answer = super().answer(request)
+            if isinstance(request, induction.GroupFacetValues):
+                assert isinstance(answer, FacetGroupingDraft)
+                for i, group in enumerate(answer.groups):
+                    if group.name == "Acme Limited":
+                        answer.groups[i] = group.model_copy(update={"name": "Acme"})
+            return answer
+
+    wide = content_facet(
+        "client",
+        facet_value("Acme Corporation", "Acme"),
+        *(facet_value(f"Client {i}") for i in range(3_000)),
+        facet_value("Acme Limited"),
+    )
+    with InductionExecutor(2) as pool:
+        (facet,) = induction.canonicalise_facets(Rename(), "(none)", [[wide]], pool)
+    assert len(facet.values) == 3_001
+    assert facet.values[0].aliases == ("Acme", "Acme Limited")
+
+
+def test_folder_aliases_count_distinct_owners_of_a_folded_path() -> None:
+    project = PROJECT.model_copy(
+        update={
+            "values": (
+                facet_value("North", folders=["Area-A", "Area-B", "area-a"]),
+                facet_value("South", folders=["area-b"]),
+            )
+        }
+    )
+    north, south = induction.with_folder_aliases(project).values
+    assert north.aliases == ("Area-A",)
+    assert south.aliases == ()
+
+
+def test_overflow_retries_mixed_bindings_and_incomplete_value_groups() -> None:
+    class MergeProjects(FakeGateway):
+        def answer(self, request: object) -> BaseModel:
+            if isinstance(request, induction.SelectFacets) and not request.feedback:
+                return FacetGroupingDraft(
+                    groups=[FacetGroupDraft(name="project", description="P", members=[1, 2])],
+                    omitted=[],
+                )
+            if isinstance(request, induction.GroupFacetValues) and request.facet.name == "project":
+                return FacetGroupingDraft(
+                    groups=[
+                        FacetGroupDraft(
+                            name="Combined",
+                            description="P",
+                            members=[1, 2] if request.feedback else [1],
+                        )
+                    ],
+                    omitted=[] if request.feedback else [2],
+                )
+            return super().answer(request)
+
+    folders = [f"p1/record-{i}" for i in range(4_000)]
+    project = PROJECT.model_copy(
+        update={"values": (facet_value("Port", "Port town", folders=folders), PROJECT.values[1])}
+    )
+    gateway = MergeProjects()
+    with InductionExecutor(1) as pool:
+        merged, content = induction.canonicalise_facets(
+            gateway, "Keep both.", [[project, SENSING]], pool
+        )
+    assert content == SENSING
+    (combined,) = merged.values
+    assert combined.value == "Combined"
+    assert set(combined.folders) == {*folders, "p2"}
+    assert set(combined.aliases) == {*folders, "p2", "Port", "Port town", "Estuary"}
+    _, selection_retry = gateway.of_type(induction.SelectFacets)
+    assert selection_retry.feedback and "mixes" in selection_retry.feedback
+    _, value_retry, _ = gateway.of_type(induction.GroupFacetValues)
+    assert value_retry.feedback and "keep every value" in value_retry.feedback
 
 
 def test_type_labels_must_each_map_to_exactly_one_canonical_type() -> None:
@@ -1608,6 +1947,14 @@ def test_every_induction_request_stays_within_the_prompt_bound_on_its_rerun() ->
             ]
         ]
     )
+    candidate = induction.FacetCandidate(
+        "client",
+        "d" * 500,
+        "content",
+        10_000,
+        (facet_value("x" * (induction.MAX_FACET_PROPOSALS_CHARS - len("1. ''"))),),
+    )
+    candidates = tuple(replace(candidate, name=f"item{n:036d}") for n in range(160))
     cards = tuple(
         induction.VersionCard(
             f"doc_{n:010d}",
@@ -1628,6 +1975,8 @@ def test_every_induction_request_stays_within_the_prompt_bound_on_its_rerun() ->
         OrganiseCorpus(folders, notes, induction.digest_batches(digests)[0], "batch 1 of 9"),
         CanonicaliseTypes(labels),
         CanonicaliseFacets(notes, proposed_values),
+        induction.SelectFacets(notes, candidates),
+        induction.GroupFacetValues(notes, candidate),
         PartitionVersions(cards, overlaps),
         WriteGuide(
             "t",
