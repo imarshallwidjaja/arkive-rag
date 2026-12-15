@@ -790,7 +790,12 @@ note verbatim. No step caps how many deliverable types a corpus has.
    (`MAX_QUOTES_PER_TERM`), defining quotes first, each group in path order;
    each quote is shown cut to 600 characters, its kind to 80, and at most
    twelve aliases of up to 120 characters each in an alias list cut to 600,
-   so a term found in hundreds of documents stays a bounded entry. A term's name, aliases and quotes are
+   so a term found in hundreds of documents stays a bounded entry. The list
+   joins aliases with commas. When that list, cut to 600 characters, would
+   show a comma inside an alias, it instead shows each alias as a JSON string
+   in brackets, so a compound
+   alias reads as one value; that list keeps only the whole aliases that fit
+   600 characters and counts the rest. A term's name, aliases and quotes are
    chosen in a total order (most frequent name, ties broken by folded then
    literal text), so the same observations in any order give the same
    request. Terms are sent
@@ -848,7 +853,12 @@ note verbatim. No step caps how many deliverable types a corpus has.
    the request showed for the term holds it. The named sections hold a form
    the entry publishes, or else an alias of the term that the rejection says
    to publish. Every form of another given term is forbidden as an alias, and
-   the rejection names at most three of them. Then `check_definitions`
+   the rejection names at most three of them. An entry whose forms belong to
+   several given terms is rejected with up to three of those forms and the
+   term owning each. When the entry's own term is one of the given terms, the
+   rejection also names up to three of that term's given aliases that the
+   entry published only in parts, such as a compound alias split at its
+   comma, to be published whole. Then `check_definitions`
    asks the Decisions API whether the cited sections establish each
    definition; below 0.5 or refused, the definition becomes `null` and is
    counted. `unsupported_definitions` counts proposed definitions demoted by

@@ -30,6 +30,7 @@ from collections import Counter
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field, replace
+from itertools import accumulate
 from typing import Any, ClassVar, Self
 
 from arkive_rag import passages as _passages
@@ -2284,12 +2285,34 @@ class TermCluster:
     def forms(self) -> frozenset[str]:
         return frozenset(f for f in map(fold_for_quote, (self.term, *self.aliases)) if f)
 
-    def render(self) -> str:
+    def _alias_list(self) -> str:
+        """The shown aliases joined by commas, or, when the joined list would show a comma
+        inside an alias, as a list of JSON strings, so a compound alias never reads as two.
+        Either way at most `MAX_TERM_ALIASES_SHOWN` aliases of `MAX_TERM_ALIAS_CHARS` in
+        `MAX_TERM_ALIASES_CHARS`, then a count of the rest; a quoted list drops whole aliases
+        rather than cut a value."""
         shown = [one_line(a, MAX_TERM_ALIAS_CHARS) for a in self.aliases[:MAX_TERM_ALIASES_SHOWN]]
         more = len(self.aliases) - len(shown)
-        aliases = one_line(
+        plain = one_line(
             ", ".join(shown) + (f" and {more} more" if more > 0 else ""), MAX_TERM_ALIASES_CHARS
         )
+        visible = len(plain) - 3 if plain.endswith("...") else len(plain)
+        starts = accumulate((len(a) + 2 for a in shown), initial=0)
+        if not any("," in a[: max(0, visible - n)] for a, n in zip(shown, starts, strict=False)):
+            return plain
+        quoted: list[str] = []
+        for alias in shown:
+            value = json.dumps(alias, ensure_ascii=False)
+            rest = len(self.aliases) - len(quoted) - 1
+            notice = f" and {rest} more" if rest else ""
+            if len(", ".join([*quoted, value])) + len("[]") + len(notice) > MAX_TERM_ALIASES_CHARS:
+                break
+            quoted.append(value)
+        more = len(self.aliases) - len(quoted)
+        return f"[{', '.join(quoted)}]" + (f" and {more} more" if more else "")
+
+    def render(self) -> str:
+        aliases = self._alias_list()
         kind = one_line(self.kind, MAX_TERM_KIND_CHARS)
         lines = [f"TERM: {one_line(self.term, 200)} (kind: {kind}; aliases: {aliases})"]
         lines += [
@@ -2559,6 +2582,47 @@ def missing_term_rejection(
     return "; ".join(parts)
 
 
+def shared_entry_rejection(
+    term: str, forms: set[str], clusters: Sequence[TermCluster], owners: Sequence[int]
+) -> str:
+    """The rejection of an entry whose forms belong to several given terms.
+
+    It names at most `MAX_BORROWED` forms with the given term owning each. When the entry's
+    own term is a given term's form, the others are forms it borrowed, and the rejection also
+    names that term's given aliases holding a published form the term does not own: aliases
+    published only in parts, such as a compound alias split at its commas, to be kept whole."""
+    own = [i for i in owners if fold_for_quote(term) in clusters[i].forms]
+    named = [
+        (form, clusters[i].term)
+        for i in owners
+        if i not in own
+        for form in sorted(clusters[i].forms & forms)
+    ]
+    listed = ", ".join(f"{f!r} (the given term {t!r})" for f, t in named[:MAX_BORROWED])
+    more = len(named) - MAX_BORROWED
+    listed += f" or {more} more" if more > 0 else ""
+    if not own:
+        return (
+            f"entry {term!r} uses forms of several given terms: {listed}; give each given term"
+            " its own entry and publish only its own forms"
+        )
+    cluster = clusters[own[0]]
+    unowned = forms - cluster.forms
+    split = [
+        alias
+        for alias, folded in ((a, fold_for_quote(a)) for a in cluster.aliases)
+        if folded not in forms and any(_find_form(folded, f) for f in unowned)
+    ]
+    rejection = (
+        f"entry {term!r} publishes forms of other given terms: {listed}; publish only forms of"
+        f" {cluster.term!r}"
+    )
+    if split:
+        whole = ", ".join(repr(a) for a in split[:MAX_BORROWED])
+        rejection += f", and publish each of its given aliases {whole} whole, never in parts"
+    return rejection
+
+
 def check_glossary(
     draft: GlossaryDraft, clusters: Sequence[TermCluster], view: CorpusView
 ) -> Checked[list[GlossaryEntry]]:
@@ -2571,8 +2635,11 @@ def check_glossary(
         aliases = canonical_aliases(entry.term, entry.aliases)
         forms = {f for f in map(fold_for_quote, (entry.term, *aliases)) if f}
         owners = [i for i, c in enumerate(clusters) if c.forms & forms]
-        if len(owners) != 1:
+        if not owners:
             rejections.append(f"entry {entry.term!r} does not name exactly one of the given terms")
+            continue
+        if len(owners) > 1:
+            rejections.append(shared_entry_rejection(entry.term, forms, clusters, owners))
             continue
         if owners[0] in answered:
             rejections.append(

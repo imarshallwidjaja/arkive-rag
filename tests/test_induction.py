@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import itertools
+import json
 import re
 import threading
 import time
@@ -2723,6 +2724,117 @@ def test_a_citation_of_a_quote_using_another_terms_form_names_both_terms_citable
     assert repaired.rejections == ()
     assert repaired.result is not None
     assert [e.term for e in repaired.result] == ["salt marsh", "TOC", "TOCs"]
+
+
+def test_a_compound_alias_with_a_comma_is_shown_whole_and_kept_whole_on_repair() -> None:
+    def observed(term: str, aliases: tuple[str, ...], quote: str, n: int) -> TermObservation:
+        return TermObservation(
+            term=term,
+            kind="concept",
+            aliases=aliases,
+            quote=quote,
+            defines=False,
+            section_ordinal=n,
+        )
+
+    sections = [
+        "Printed matter, catalogued as fine print, jobbing print, fills the archive.",
+        "Printed matter arrives weekly.",
+        "Jobbing print covers tickets and labels.",
+        "Each jobbing print run is short.",
+    ]
+    view = view_of(
+        (
+            "p1/archive.md",
+            reading(
+                sections,
+                [
+                    observed("printed matter", ("fine print, jobbing print",), sections[0], 1),
+                    observed("printed matter", (), sections[1], 2),
+                    observed("jobbing print", (), sections[2], 3),
+                    observed("jobbing print", (), sections[3], 4),
+                ],
+            ),
+        )
+    )
+    clusters = term_clusters(view)
+    assert [c.term for c in clusters] == ["jobbing print", "printed matter"]
+    # The compound alias is one quoted value; a list without commas renders as before.
+    assert clusters[1].render().splitlines()[0] == (
+        'TERM: printed matter (kind: concept; aliases: ["fine print, jobbing print"])'
+    )
+    assert clusters[0].render().splitlines()[0] == "TERM: jobbing print (kind: concept; aliases: )"
+    plain = induction.TermCluster("TOC", "acronym", ("tidal outfall channel", "TOCs"), (), ())
+    assert plain.render() == "TERM: TOC (kind: acronym; aliases: tidal outfall channel, TOCs)"
+    at = [sec("p1/archive.md", n) for n in range(5)]
+
+    def draft(matter_aliases: list[str]) -> GlossaryDraft:
+        return GlossaryDraft(
+            entries=[
+                GlossaryEntryDraft(
+                    term="printed matter",
+                    kind="concept",
+                    aliases=matter_aliases,
+                    senses=[SenseDraft(definition=None, citations=[at[1], at[2]])],
+                ),
+                GlossaryEntryDraft(
+                    term="jobbing print",
+                    kind="concept",
+                    aliases=[],
+                    senses=[SenseDraft(definition=None, citations=[at[3], at[4]])],
+                ),
+            ]
+        )
+
+    # Split at its comma, the alias hands one part to the other given term.
+    split = induction.check_glossary(draft(["fine print", "jobbing print"]), clusters, view)
+    assert split.rejections == (
+        "entry 'printed matter' publishes forms of other given terms: 'jobbing print' (the given"
+        " term 'jobbing print'); publish only forms of 'printed matter', and publish each of its"
+        " given aliases 'fine print, jobbing print' whole, never in parts",
+        "no entry for the term 'printed matter'",
+    )
+    whole = induction.check_glossary(draft(["fine print, jobbing print"]), clusters, view)
+    assert whole.rejections == ()
+    assert whole.result is not None
+    assert [(e.term, e.aliases) for e in whole.result] == [
+        ("printed matter", ("fine print, jobbing print",)),
+        ("jobbing print", ()),
+    ]
+    # An entry under a name of its own that spans many given terms names a bounded few.
+    many = [induction.TermCluster(f"term {n}", "concept", (), (), ()) for n in range(5)]
+    (spread, *missing) = induction.check_glossary(
+        glossary_draft("something else", [[at[1]]], [f"term {n}" for n in range(5)]), many, view
+    ).rejections
+    assert spread == (
+        "entry 'something else' uses forms of several given terms: 'term 0' (the given term"
+        " 'term 0'), 'term 1' (the given term 'term 1'), 'term 2' (the given term 'term 2') or 2"
+        " more; give each given term its own entry and publish only its own forms"
+    )
+    assert len(missing) == 5
+
+
+def test_quoted_alias_lists_keep_the_alias_bounds() -> None:
+    aliases = tuple(f"variant {n}, " + "x" * 200 for n in range(14))
+    shown = induction.TermCluster("t", "k", aliases, (), ()).render()
+    listed = shown.removeprefix("TERM: t (kind: k; aliases: ").removesuffix(")")
+    quoted, more = listed.rsplit("] and ", 1)
+    values = json.loads(quoted + "]")
+    assert len(listed) <= induction.MAX_TERM_ALIASES_CHARS
+    assert values == [induction.one_line(a, induction.MAX_TERM_ALIAS_CHARS) for a in aliases[:4]]
+    assert more == f"{14 - len(values)} more"
+    # A comma the 600-character cut hides from the plain list leaves it as it was; five aliases
+    # and their separators fill 595 characters, and the cut keeps 597 before its "...".
+    plain = tuple(f"{n}" * 117 for n in range(5))
+
+    def alias_list(last: str) -> str:
+        rendered = induction.TermCluster("t", "k", (*plain, last), (), ()).render()
+        return rendered.removeprefix("TERM: t (kind: k; aliases: ").removesuffix(")")
+
+    for hidden in ("zz, compound", "zzzz, compound"):
+        assert alias_list(hidden) == ", ".join(plain) + ", zz..."
+    quoted = ", ".join(f'"{a}"' for a in plain[:4])
+    assert alias_list("z, compound") == f"[{quoted}] and 2 more"
 
 
 def test_glossary_drafts_without_senses_or_citations_are_rejected_and_rerun(
