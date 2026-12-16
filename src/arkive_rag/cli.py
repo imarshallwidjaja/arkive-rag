@@ -195,6 +195,11 @@ def build(
         write_snapshot(corpus, output)
     chunk_count = len(corpus.all_chunks())
     typer.echo(f"build report: {corpus.build_report.model_dump_json()}")
+    omitted = corpus.glossary_omissions
+    typer.echo(
+        f"glossary omissions (not stored in the snapshot): citations={omitted.citations}"
+        f" senses={omitted.senses} terms={omitted.terms}"
+    )
     typer.echo(f"wrote {output}: {len(corpus.documents)} documents, {chunk_count} chunks")
 
 

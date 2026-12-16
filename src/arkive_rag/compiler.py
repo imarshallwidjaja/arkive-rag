@@ -3572,6 +3572,7 @@ def compile_corpus(
         guide_markdown=knowledge.guide_markdown,
         facets=knowledge.facets,
         glossary=knowledge.glossary,
+        glossary_omissions=knowledge.glossary_omissions,
         deliverable_types=knowledge.deliverable_types,
         feedback_lessons=knowledge.feedback_lessons,
         unit_clusters=knowledge.unit_clusters,

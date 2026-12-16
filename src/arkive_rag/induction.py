@@ -5,10 +5,12 @@ canonical deliverable type and feedback role), bind (facet values to documents),
 families, feedback lessons and the glossary, and last the topic guide. Recurring text units
 are computed in code (`arkive_rag.passages`). Every generating step goes through
 `generate_checked`: run, validate, rerun once with the rejections named, then raise. Only
-three outcomes reduce output without failing, and the build report counts each: an
-observation or feedback lesson whose quote is still unlocated after the rerun, a glossary
-definition the support check does not confirm (kept with `definition=None`), and a feedback
-lesson it does not confirm (dropped).
+four outcomes reduce output without failing, and the build counts each: an observation or
+feedback lesson whose quote is still unlocated after the rerun, a glossary definition the
+support check does not confirm (kept with `definition=None`), and a feedback lesson it does
+not confirm (dropped), all in the build report; and a glossary citation still unmatched
+after the rerun (dropped, with a sense or term left without citations), counted in
+`GlossaryOmissions`, which `build` prints and the snapshot does not store.
 
 Every prompt is bounded whatever the corpus size: documents reach the organisation step as
 one-line digests in batches, heading paths are cut by `heading_context`, curator notes by
@@ -53,7 +55,7 @@ from arkive_rag.models import (
     FeedbackLessonsDraft,
     GlossaryDraft,
     GlossaryEntry,
-    GlossaryEntryDraft,
+    GlossaryOmissions,
     GlossarySense,
     GuideDraft,
     LocatedAttribute,
@@ -2566,14 +2568,22 @@ def missing_term_rejection(
     clusters: Sequence[TermCluster],
     owner: int,
     view: CorpusView,
+    kept: Sequence[str],
 ) -> str:
     """The rejection of an entry's citation of a section holding none of its `forms`.
 
-    It names citable sections in two dead ends: the term's quote in the cited section uses a
-    form of another given term, which the entry must not publish as an alias, or no section
-    the prompt showed for the term holds it (an observation's quote need not name its term).
-    The sections hold a form the entry publishes, else an owned alias it would publish.
-    Otherwise the writer can find a citable section or the form used in the prompt."""
+    A form of another given term in the term's quote from the cited section is named as one
+    the entry must not publish as an alias.
+
+    When the citing sense has other citations holding a published form (`kept`), the
+    rejection asks for the citation's removal without a replacement and names up to
+    `MAX_REPAIR_SITES` of `kept`.
+
+    Otherwise it names citable sections in two dead ends: that quote borrows another term's
+    form, or no section the prompt showed for the term holds it (an observation's quote need
+    not name its term). The sections hold a form the entry publishes, else an owned alias it
+    would publish. Otherwise the writer can find a citable section or the form used in the
+    prompt."""
     head = f"{citation} contains neither {term!r} nor an alias the entry gives"
     generic = f"{head}; cite sections where the term occurs, or add the form used there as an alias"
     cluster = clusters[owner]
@@ -2585,6 +2595,25 @@ def missing_term_rejection(
         for form in sorted(other.forms)
         if any(_find_form(quote, form) for quote in quotes)
     ]
+    never = ""
+    if borrowed:
+        named = ", ".join(f"{f!r} (the given term {t!r})" for f, t in borrowed[:MAX_BORROWED])
+        more = len(borrowed) - MAX_BORROWED
+        never = (
+            f"never publish {named}{f' or {more} more' if more > 0 else ''} as an alias of {term!r}"
+        )
+    if kept:
+        listed = ", ".join(kept[:MAX_REPAIR_SITES])
+        listed += (
+            f" and {len(kept) - MAX_REPAIR_SITES} more" if len(kept) > MAX_REPAIR_SITES else ""
+        )
+        parts = [
+            head,
+            f"remove {citation} from that sense without replacing it, and keep the sense's"
+            f" citations that hold the term, such as {listed}",
+            "keep the definition only if those citations establish it",
+        ]
+        return "; ".join([*parts, never] if never else parts)
     shown = {q.section_id for q in cluster.quotes} | {o.section_id for o in cluster.occurrences}
     if not borrowed and any(view.term_match(s, f) for s in shown for f in cluster.forms):
         return generic
@@ -2603,12 +2632,8 @@ def missing_term_rejection(
         )
         parts.append(f"cite where it occurs instead: {listed}")
         parts.append("keep the definition null unless the cited sections establish it")
-    if borrowed:
-        named = ", ".join(f"{f!r} (the given term {t!r})" for f, t in borrowed[:MAX_BORROWED])
-        more = len(borrowed) - MAX_BORROWED
-        parts.append(
-            f"never publish {named}{f' or {more} more' if more > 0 else ''} as an alias of {term!r}"
-        )
+    if never:
+        parts.append(never)
     if not sites:
         parts.append("cite sections where the term occurs, or add a form of this term as an alias")
     return "; ".join(parts)
@@ -2655,68 +2680,94 @@ def shared_entry_rejection(
     return rejection
 
 
+@dataclass(frozen=True)
+class GlossaryBatch:
+    """The entries a checked answer keeps for one batch, and what the check left out of that
+    answer to keep them (`GlossaryOmissions`)."""
+
+    entries: tuple[GlossaryEntry, ...]
+    omitted: GlossaryOmissions
+
+
 def check_glossary(
     draft: GlossaryDraft, clusters: Sequence[TermCluster], view: CorpusView
-) -> Checked[list[GlossaryEntry]]:
-    """Every given term gets one entry, and every cited section contains the entry's term or
-    one of the aliases it publishes. Structure is checked before any entry is built."""
+) -> Checked[GlossaryBatch]:
+    """Every given term gets one entry of its own with at least one sense, and every sense
+    cites at least one section as drafted; otherwise the answer is rejected. A cited ID that
+    is no citable section, or whose section holds neither the entry's term nor an alias it
+    publishes, is a rejection that reduces the answer: once the rerun is used, the citation is
+    dropped, then a sense left without citations, then an entry left without senses."""
     rejections: list[str] = []
-    accepted: list[tuple[GlossaryEntryDraft, tuple[str, ...]]] = []
+    structural = False
+    entries: list[GlossaryEntry] = []
+    dropped_citations = dropped_senses = dropped_terms = 0
     answered: set[int] = set()
     for entry in draft.entries:
         aliases = canonical_aliases(entry.term, entry.aliases)
         forms = {f for f in map(fold_for_quote, (entry.term, *aliases)) if f}
         owners = [i for i, c in enumerate(clusters) if c.forms & forms]
-        if not owners:
-            rejections.append(f"entry {entry.term!r} does not name exactly one of the given terms")
-            continue
-        if len(owners) > 1:
-            rejections.append(shared_entry_rejection(entry.term, forms, clusters, owners))
+        if len(owners) != 1:
+            structural = True
+            rejections.append(
+                shared_entry_rejection(entry.term, forms, clusters, owners)
+                if owners
+                else f"entry {entry.term!r} does not name exactly one of the given terms"
+            )
             continue
         if owners[0] in answered:
+            structural = True
             rejections.append(
                 f"term {clusters[owners[0]].term!r} has two entries; give one entry with"
                 " several senses"
             )
         answered.add(owners[0])
-        problems = len(rejections)
         if not entry.senses:
+            structural = True
             rejections.append(f"entry {entry.term!r} has no senses")
+        senses: list[GlossarySense] = []
         for sense in entry.senses:
             if not sense.citations:
+                structural = True
                 rejections.append(f"a sense of {entry.term!r} has no citations")
-            for citation in sense.citations:
+            held: list[str] = []
+            unmatched: list[str] = []
+            for citation in dict.fromkeys(sense.citations):
+                matched = citation in view.sections and any(
+                    view.term_match(citation, f) for f in forms
+                )
+                (held if matched else unmatched).append(citation)
+            for citation in unmatched:
                 if citation not in view.sections:
                     rejections.append(f"{entry.term!r}: {citation!r} is not a citable section ID")
-                elif not any(view.term_match(citation, f) for f in forms):
+                else:
                     rejections.append(
                         missing_term_rejection(
-                            entry.term, frozenset(forms), citation, clusters, owners[0], view
+                            entry.term, frozenset(forms), citation, clusters, owners[0], view, held
                         )
                     )
-        if len(rejections) == problems:
-            accepted.append((entry, aliases))
+            dropped_citations += len(unmatched)
+            if held:
+                senses.append(GlossarySense(definition=sense.definition, citations=tuple(held)))
+            else:
+                dropped_senses += 1
+        if senses:
+            entries.append(
+                GlossaryEntry(
+                    term=entry.term, kind=entry.kind, aliases=aliases, senses=tuple(senses)
+                )
+            )
+        else:
+            dropped_terms += 1
     for index, cluster in enumerate(clusters):
         if index not in answered:
+            structural = True
             rejections.append(f"no entry for the term {cluster.term!r}")
-    if rejections:
+    if structural:
         return Checked.reject(rejections)
-    return Checked.accept(
-        [
-            GlossaryEntry(
-                term=entry.term,
-                kind=entry.kind,
-                aliases=aliases,
-                senses=tuple(
-                    GlossarySense(
-                        definition=s.definition, citations=tuple(dict.fromkeys(s.citations))
-                    )
-                    for s in entry.senses
-                ),
-            )
-            for entry, aliases in accepted
-        ]
+    batch = GlossaryBatch(
+        tuple(entries), GlossaryOmissions(dropped_citations, dropped_senses, dropped_terms)
     )
+    return Checked.reduce(rejections, batch) if rejections else Checked.accept(batch)
 
 
 DEFINITION_OPERATION = "check_definitions"
@@ -2731,6 +2782,7 @@ class GlossaryResult:
     entries: tuple[GlossaryEntry, ...]
     unsupported: int
     refusals: int
+    omitted: GlossaryOmissions
 
 
 def write_glossary(
@@ -2738,14 +2790,15 @@ def write_glossary(
 ) -> GlossaryResult:
     batches = glossary_batches(term_clusters(view))
 
-    def write(batch: tuple[TermCluster, ...]) -> list[GlossaryEntry]:
+    def write(batch: tuple[TermCluster, ...]) -> GlossaryBatch:
         return generate_checked(
             "glossary",
             lambda feedback: gateway.run(WriteGlossary(batch, feedback)),
             lambda draft: check_glossary(draft, batch, view),
         )
 
-    entries = [e for batch in pool.map(write, batches) for e in batch]
+    written = pool.map(write, batches)
+    entries = [e for batch in written for e in batch.entries]
     checks = [
         (e, i, entry.term, sense.definition, sense.citations)
         for e, entry in enumerate(entries)
@@ -2779,7 +2832,16 @@ def write_glossary(
         for e, entry in enumerate(entries)
     )
     ordered = tuple(sorted(result, key=lambda e: (fold_text(e.term), e.term)))
-    return GlossaryResult(ordered, len(demoted), sum(p is None for p in verdicts))
+    return GlossaryResult(
+        ordered,
+        len(demoted),
+        sum(p is None for p in verdicts),
+        GlossaryOmissions(
+            sum(b.omitted.citations for b in written),
+            sum(b.omitted.senses for b in written),
+            sum(b.omitted.terms for b in written),
+        ),
+    )
 
 
 # Step 6: guide.
@@ -3059,6 +3121,7 @@ class CorpusKnowledge:
     roles: dict[str, DocumentRole]
     deliverable_types: tuple[DeliverableType, ...]
     glossary: tuple[GlossaryEntry, ...]
+    glossary_omissions: GlossaryOmissions
     feedback_lessons: tuple[FeedbackLesson, ...]
     unit_clusters: tuple[UnitCluster, ...]
     guide_markdown: str
@@ -3165,6 +3228,7 @@ def induce(
         roles=roles,
         deliverable_types=organisation.deliverable_types,
         glossary=glossary.entries,
+        glossary_omissions=glossary.omitted,
         feedback_lessons=tuple(lesson for r in lessons for lesson in r.lessons),
         unit_clusters=unit_clusters(view, proposed),
         guide_markdown=guide,

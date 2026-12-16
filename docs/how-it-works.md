@@ -28,7 +28,7 @@ An engineer runs `arkive-rag build` on the prepared folder. The build does the w
 
 **Flags standard wording.** Arkive finds paragraphs, list items and table headers that appear in more than one document, and records every document that holds them. An assistant can then tell which text is the team's standard wording.
 
-**Writes a glossary and a guide.** Arkive collects the collection's own terms and acronyms with cited definitions. When the evidence does not support a definition, Arkive leaves it empty instead of guessing. It also writes a short guide to the whole collection, with citations.
+**Writes a glossary and a guide.** Arkive collects the collection's own terms and acronyms with cited definitions. When the evidence does not support a definition, Arkive leaves it empty instead of guessing. When a cited passage still does not contain the term after one retry, Arkive removes that citation and leaves out a meaning or term with no citation left. The build prints how many it left out; the snapshot does not keep those numbers. It also writes a short guide to the whole collection, with citations.
 
 **Saves one portable file.** Everything goes into a single SQLite database file. With a build cache, rebuilding an unchanged folder costs nothing when the cache already holds every request, which a new Arkive version or a different routing preset can change. Adding a file costs only the reading of that file plus a fresh pass over the collection as a whole. Changing a curated filter map reuses every cached page reading and document summary, but can repeat the filter checks, the guide and the embeddings for meaning-based search.
 

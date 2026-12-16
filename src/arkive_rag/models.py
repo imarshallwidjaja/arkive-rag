@@ -822,8 +822,21 @@ class CompiledDocument(_Frozen):
 
 
 @dataclass(frozen=True)
+class GlossaryOmissions:
+    """What the glossary left out after one rerun: distinct cited IDs per sense whose section
+    is not citable or holds none of the entry's forms, senses with no citation left, and terms
+    with no sense left (their citations and senses counted too). `build` prints these; the
+    snapshot does not store them."""
+
+    citations: int
+    senses: int
+    terms: int
+
+
+@dataclass(frozen=True)
 class CompiledCorpus:
-    """A whole compiled topic. `embeddings` row i belongs to the i-th chunk in document order."""
+    """A whole compiled topic. `embeddings` row i belongs to the i-th chunk in document order.
+    `glossary_omissions` is build output only; `write_snapshot` does not store it."""
 
     corpus_dir: Path
     topic: str
@@ -834,6 +847,7 @@ class CompiledCorpus:
     guide_markdown: str
     facets: tuple[Facet, ...]
     glossary: tuple[GlossaryEntry, ...]
+    glossary_omissions: GlossaryOmissions
     deliverable_types: tuple[DeliverableType, ...]
     feedback_lessons: tuple[FeedbackLesson, ...]
     unit_clusters: tuple[UnitCluster, ...]

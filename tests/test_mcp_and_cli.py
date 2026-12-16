@@ -44,9 +44,13 @@ from typer.testing import CliRunner
 from arkive_rag import __version__, cli
 from arkive_rag.cli import app
 from arkive_rag.compiler import encode_page_image
+from arkive_rag.induction import WriteGlossary
 from arkive_rag.models import (
     ArkiveError,
+    GlossaryDraft,
+    GlossaryEntryDraft,
     ObservationDraft,
+    SenseDraft,
     SnapshotIntegrityError,
     TopicPage,
     document_id,
@@ -83,6 +87,7 @@ from arkive_rag.snapshot import (
 )
 from tests.support import (
     BATHYMETRY_CORPUS,
+    ESTUARY_PROPOSAL,
     HARBOUR_MEMO,
     MARKETING_CORPUS,
     FakeGateway,
@@ -1282,6 +1287,53 @@ def test_cli_builds_differently_organised_corpora_into_different_knowledge(
         ["Churn", "CTA", "ICP"],
         ["campaign brief", "review notes"],
     )
+
+
+def test_cli_build_prints_glossary_omissions_that_the_snapshot_does_not_store(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    for key in ("ARKIVE_ROUTING", "ARKIVE_SERVICE_TIER"):
+        monkeypatch.delenv(key, raising=False)
+    # The proposal's budget section says only "LAT", which this entry does not publish, on the
+    # first run and on the rerun alike.
+    unmatched = GlossaryDraft(
+        entries=[
+            GlossaryEntryDraft(
+                term="Lowest astronomical tide",
+                kind="acronym",
+                aliases=[],
+                senses=[SenseDraft(definition=None, citations=[f"{ESTUARY_PROPOSAL}_sec_002"])],
+            )
+        ]
+    )
+    gateway = FakeGateway(glossary_script=[unmatched, unmatched])
+    monkeypatch.setattr(cli, "OpenAIGateway", lambda **options: gateway)
+    corpus = tmp_path / "bathymetry"
+    for rel_path, text in BATHYMETRY_CORPUS.items():
+        (corpus / rel_path).parent.mkdir(parents=True, exist_ok=True)
+        (corpus / rel_path).write_text(text, encoding="utf-8")
+    output = tmp_path / "bathymetry.arkive.db"
+
+    built = CliRunner().invoke(app, ["build", str(corpus), "-o", str(output)])
+
+    assert built.exit_code == 0, built.output
+    lines = built.stdout.splitlines()
+    report = next(i for i, line in enumerate(lines) if line.startswith("build report: {"))
+    assert lines[report + 1] == (
+        "glossary omissions (not stored in the snapshot): citations=1 senses=1 terms=1"
+    )
+    assert lines[report + 2].startswith(f"wrote {output}: ")
+    first, rerun = gateway.of_type(WriteGlossary)
+    assert first.feedback is None and rerun.feedback is not None
+    # The snapshot keeps the reduced glossary and the build report it always had.
+    with TopicSnapshot.open(output) as snap:
+        assert snap.glossary == []
+        assert snap.build_report.model_dump_json() == lines[report].removeprefix("build report: ")
+    with sqlite3.connect(output) as db:
+        (meta,) = db.execute("SELECT group_concat(key || value) FROM corpus_meta").fetchone()
+    db.close()
+    assert "omission" not in meta
 
 
 # Remote serving: `arkive-rag-remote` behind the bearer gate, fed by a digest-pinned object.

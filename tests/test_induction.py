@@ -67,8 +67,8 @@ from arkive_rag.models import (
     FeedbackLessonDraft,
     FeedbackLessonsDraft,
     GlossaryDraft,
-    GlossaryEntry,
     GlossaryEntryDraft,
+    GlossaryOmissions,
     LocatedAttribute,
     ObservationCard,
     OrganisationDraft,
@@ -2366,11 +2366,22 @@ def test_every_glossary_citation_must_contain_a_form_the_entry_publishes(tmp_pat
     unpublished = glossary_draft("Lowest astronomical tide", [[f"{ESTUARY_PROPOSAL}_sec_002"]])
     gateway = FakeGateway(glossary_script=[unpublished, unpublished])
 
-    with pytest.raises(RejectedOutputError, match=f"{ESTUARY_PROPOSAL}_sec_002 contains neither"):
-        compile_files(tmp_path, BATHYMETRY_CORPUS, gateway)
+    # Still unmatched after the rerun: the citation is dropped, then the sense and the term it
+    # leaves without one, though the batch holds no other term.
+    dropped = compile_files(tmp_path, BATHYMETRY_CORPUS, gateway)
     first, rerun = gateway.of_type(WriteGlossary)
     assert [c.term for c in first.clusters] == ["LAT"]
     assert rerun.feedback is not None and "add the form used there as an alias" in rerun.feedback
+    assert dropped.glossary == ()
+    assert dropped.glossary_omissions == GlossaryOmissions(citations=1, senses=1, terms=1)
+    assert dropped.build_report.unsupported_definitions == 0
+
+    # A rerun that fixes the citation drops nothing.
+    corrected = compile_files(
+        tmp_path / "corrected", BATHYMETRY_CORPUS, FakeGateway(glossary_script=[unpublished])
+    )
+    assert [e.term for e in corrected.glossary] == ["LAT"]
+    assert corrected.glossary_omissions == GlossaryOmissions(citations=0, senses=0, terms=0)
 
     published = glossary_draft(
         "Lowest astronomical tide", [[f"{ESTUARY_PROPOSAL}_sec_002"]], ["LAT"]
@@ -2381,6 +2392,55 @@ def test_every_glossary_citation_must_contain_a_form_the_entry_publishes(tmp_pat
     assert [(e.term, e.aliases) for e in corpus.glossary] == [
         ("Lowest astronomical tide", ("LAT",))
     ]
+
+
+def test_a_rerun_reduces_each_sense_to_its_matched_citations_and_judges_only_those(
+    tmp_path: Path,
+) -> None:
+    loyalty = {n: f"{LOYALTY_BRIEF}_sec_00{n}" for n in (2, 3)}
+    unknown = "doc_0000000000_sec_001"
+
+    def entry(term: str, senses: list[tuple[str | None, list[str]]]) -> GlossaryEntryDraft:
+        return GlossaryEntryDraft(
+            term=term,
+            kind="concept",
+            aliases=["call to action"] if term == "CTA" else [],
+            senses=[SenseDraft(definition=d, citations=c) for d, c in senses],
+        )
+
+    button = "CTA (call to action) is the button that closes every email."
+    draft = GlossaryDraft(
+        entries=[
+            # The audience section never names "Churn" as drafted here.
+            entry("Churn", [(None, [f"{SPRING_BRIEF}_sec_002"])]),
+            entry(
+                "CTA",
+                [
+                    # One matched citation kept, a repeated unmatched one dropped once.
+                    (button, [loyalty[3], loyalty[2], loyalty[2]]),
+                    # An unmatched and an unknown ID: the sense goes.
+                    ("A second meaning.", [loyalty[2], unknown]),
+                ],
+            ),
+            entry("ICP", [(None, [f"{SPRING_BRIEF}_sec_003"])]),
+        ]
+    )
+    gateway = FakeGateway(glossary_script=[draft, draft])
+
+    corpus = compile_files(tmp_path, MARKETING_CORPUS, gateway)
+
+    rerun = gateway.of_type(WriteGlossary)[1].feedback
+    assert rerun is not None
+    assert f"'CTA': '{unknown}' is not a citable section ID" in rerun
+    assert f"remove {loyalty[2]} from that sense without replacing it" in rerun
+    assert [e.term for e in corpus.glossary] == ["CTA", "ICP"]
+    assert senses(corpus, "CTA") == [(button, (loyalty[3],))]
+    assert corpus.glossary_omissions == GlossaryOmissions(citations=4, senses=2, terms=1)
+    assert corpus.build_report.unsupported_definitions == 0
+    # The definition is judged against the kept citation alone.
+    (judged,) = [e for op, e, _ in gateway.judged if op == "check_definitions"]
+    assert f"=== {loyalty[3]}:" in judged
+    assert f"=== {loyalty[2]}:" not in judged
 
 
 def saline_crust(aliases: tuple[str, ...] = ()) -> TermObservation:
@@ -2475,7 +2535,7 @@ def footnoted_report(
 
 def check_citations(
     view: CorpusView, term: str, *citations: str, aliases: Sequence[str] = ()
-) -> Checked[list[GlossaryEntry]]:
+) -> Checked[induction.GlossaryBatch]:
     return induction.check_glossary(
         glossary_draft(term, [list(citations)], aliases), term_clusters(view), view
     )
@@ -2494,11 +2554,22 @@ def test_a_term_with_a_footnote_reference_is_cited_where_it_is_used_not_at_its_f
     assert f"cite where it occurs instead: {use} (excerpt:" in rejection
     assert "keep the definition null unless the cited sections establish it" in rejection
     assert "add the form used there as an alias" not in rejection
-    assert check_citations(view, "saline crust", use, footnote).rejections
+    # Beside the use in one sense, the footnote is only to be dropped; the use stays.
+    assert check_citations(view, "saline crust", use, footnote).rejections == (
+        f"{footnote} contains neither 'saline crust' nor an alias the entry gives; remove"
+        f" {footnote} from that sense without replacing it, and keep the sense's citations that"
+        f" hold the term, such as {use}; keep the definition only if those citations establish it",
+    )
+    # A use cited by another sense leaves the footnote's own sense without one.
+    (alone,) = induction.check_glossary(
+        glossary_draft("saline crust", [[use], [footnote]]), term_clusters(view), view
+    ).rejections
+    assert f"cite where it occurs instead: {use} (excerpt:" in alone
+    assert "remove" not in alone
     used = check_citations(view, "saline crust", use)
     assert used.rejections == ()
     assert used.result is not None
-    ((sense,),) = [e.senses for e in used.result]
+    ((sense,),) = [e.senses for e in used.result.entries]
     assert (sense.definition, sense.citations) == (None, (use,))
 
 
@@ -2729,6 +2800,7 @@ def test_a_citation_of_a_quote_using_another_terms_form_names_both_terms_citable
         "One TOC feeds the two TOCs downstream.",
         "Grazing leaves bare salt in places, and marsh birds return in spring.",
         "A salt marsh floods daily.",
+        "The last TOC empties at dusk.",
     ]
     terms = [
         observed("TOC", ("tidal outfall channel",), sections[0], 1),
@@ -2743,7 +2815,7 @@ def test_a_citation_of_a_quote_using_another_terms_form_names_both_terms_citable
     view = view_of(("p1/survey.md", reading(sections, terms)))
     clusters = term_clusters(view)
     assert [c.term for c in clusters] == ["salt marsh", "TOC", "TOCs"]
-    at = [sec("p1/survey.md", n) for n in range(8)]
+    at = [sec("p1/survey.md", n) for n in range(9)]
 
     def draft(toc_aliases: list[str], toc_citations: list[int]) -> GlossaryDraft:
         def entry(term: str, aliases: list[str], cited: list[int]) -> GlossaryEntryDraft:
@@ -2762,7 +2834,7 @@ def test_a_citation_of_a_quote_using_another_terms_form_names_both_terms_citable
             ]
         )
 
-    first = induction.check_glossary(draft(["tidal outfall channel"], [1, 3]), clusters, view)
+    first = induction.check_glossary(draft(["tidal outfall channel"], [3]), clusters, view)
     (rejection,) = first.rejections
     # The legal sections come first; the plural is forbidden as an alias, not as a citation.
     assert rejection.startswith(f"{at[3]} contains neither 'TOC' nor an alias the entry gives;")
@@ -2770,24 +2842,70 @@ def test_a_citation_of_a_quote_using_another_terms_form_names_both_terms_citable
     assert "never publish 'tocs' (the given term 'TOCs') as an alias of 'TOC'" in rejection
     assert rejection.index("cite where it occurs instead") < rejection.index("never publish")
     assert "add the form used there as an alias" not in rejection
+    # Beside citations holding the term, the bad one is only to be removed: the rejection
+    # names a bounded few of the sense's own good citations and still forbids the borrowing.
+    (mixed,) = induction.check_glossary(
+        draft(["tidal outfall channel"], [1, 2, 3, 5, 8, 1]), clusters, view
+    ).rejections
+    assert mixed == (
+        f"{at[3]} contains neither 'TOC' nor an alias the entry gives; remove {at[3]} from that"
+        f" sense without replacing it, and keep the sense's citations that hold the term, such as"
+        f" {at[1]}, {at[2]}, {at[5]} and 1 more; keep the definition only if those citations"
+        " establish it; never publish 'tocs' (the given term 'TOCs') as an alias of 'TOC'"
+    )
     # Quotes are read one by one: no 'salt marsh' across the two quotes of section 6.
     (separate,) = induction.check_glossary(
-        draft(["tidal outfall channel"], [1, 6]), clusters, view
+        draft(["tidal outfall channel"], [6]), clusters, view
     ).rejections
     assert separate == (
         f"{at[6]} contains neither 'TOC' nor an alias the entry gives; cite sections where the"
         " term occurs, or add the form used there as an alias"
     )
+    (separate_mixed,) = induction.check_glossary(
+        draft(["tidal outfall channel"], [1, 6]), clusters, view
+    ).rejections
+    assert separate_mixed.startswith(f"{at[6]} contains neither 'TOC'")
+    assert f"such as {at[1]}; keep the definition" in separate_mixed
+    assert "never publish" not in separate_mixed
     # Taking the other term's form as an alias still leaves a term without its entry.
     borrowed = induction.check_glossary(
         draft(["tidal outfall channel", "TOCs"], [1, 3]), clusters, view
     )
     assert "no entry for the term 'TOC'" in borrowed.rejections
+    assert borrowed.result is None
     # Section 5 names both terms, so both entries cite it.
-    repaired = induction.check_glossary(draft(["tidal outfall channel"], [1, 2, 5]), clusters, view)
+    legit = draft(["tidal outfall channel"], [1, 2, 5])
+    repaired = induction.check_glossary(legit, clusters, view)
     assert repaired.rejections == ()
     assert repaired.result is not None
-    assert [e.term for e in repaired.result] == ["salt marsh", "TOC", "TOCs"]
+    assert [e.term for e in repaired.result.entries] == ["salt marsh", "TOC", "TOCs"]
+
+    # A malformed answer is rejected whole, never reduced, beside entries that pass.
+    salt, toc, tocs = legit.entries
+
+    def malformed(*entries: GlossaryEntryDraft) -> tuple[str, ...]:
+        checked = induction.check_glossary(GlossaryDraft(entries=list(entries)), clusters, view)
+        assert checked.result is None
+        return checked.rejections
+
+    unowned = toc.model_copy(update={"term": "culvert", "aliases": []})
+    assert malformed(salt, toc, tocs, unowned) == (
+        "entry 'culvert' does not name exactly one of the given terms",
+    )
+    assert malformed(salt, toc, tocs, toc) == (
+        "term 'TOC' has two entries; give one entry with several senses",
+    )
+    shared = toc.model_copy(update={"term": "channels", "aliases": ["TOC", "TOCs"]})
+    (spanning,) = malformed(salt, toc, tocs, shared)
+    assert spanning.startswith("entry 'channels' uses forms of several given terms")
+    assert malformed(salt, toc.model_copy(update={"senses": []}), tocs) == (
+        "entry 'TOC' has no senses",
+    )
+    uncited = [SenseDraft(definition=None, citations=[])]
+    assert malformed(salt, toc.model_copy(update={"senses": uncited}), tocs) == (
+        "a sense of 'TOC' has no citations",
+    )
+    assert malformed(salt, tocs) == ("no entry for the term 'TOC'",)
 
 
 def test_a_compound_alias_with_a_comma_is_shown_whole_and_kept_whole_on_repair() -> None:
@@ -2852,6 +2970,7 @@ def test_a_compound_alias_with_a_comma_is_shown_whole_and_kept_whole_on_repair()
 
     # Split at its comma, the alias hands one part to the other given term.
     split = induction.check_glossary(draft(["fine print", "jobbing print"]), clusters, view)
+    assert split.result is None
     assert split.rejections == (
         "entry 'printed matter' publishes forms of other given terms: 'jobbing print' (the given"
         " term 'jobbing print'); publish only forms of 'printed matter', and publish each of its"
@@ -2861,15 +2980,17 @@ def test_a_compound_alias_with_a_comma_is_shown_whole_and_kept_whole_on_repair()
     whole = induction.check_glossary(draft(["fine print, jobbing print"]), clusters, view)
     assert whole.rejections == ()
     assert whole.result is not None
-    assert [(e.term, e.aliases) for e in whole.result] == [
+    assert [(e.term, e.aliases) for e in whole.result.entries] == [
         ("printed matter", ("fine print, jobbing print",)),
         ("jobbing print", ()),
     ]
     # An entry under a name of its own that spans many given terms names a bounded few.
     many = [induction.TermCluster(f"term {n}", "concept", (), (), ()) for n in range(5)]
-    (spread, *missing) = induction.check_glossary(
+    spanned = induction.check_glossary(
         glossary_draft("something else", [[at[1]]], [f"term {n}" for n in range(5)]), many, view
-    ).rejections
+    )
+    assert spanned.result is None
+    (spread, *missing) = spanned.rejections
     assert spread == (
         "entry 'something else' uses forms of several given terms: 'term 0' (the given term"
         " 'term 0'), 'term 1' (the given term 'term 1'), 'term 2' (the given term 'term 2') or 2"
@@ -2905,11 +3026,14 @@ def test_glossary_drafts_without_senses_or_citations_are_rejected_and_rerun(
     tmp_path: Path,
 ) -> None:
     no_senses = glossary_draft("LAT", [])
-    no_citations = glossary_draft("LAT", [[]])
+    # A sense drafted without citations stays an error beside one that could be reduced.
+    unknown = "doc_0000000000_sec_001"
+    no_citations = glossary_draft("LAT", [[], [unknown]])
     gateway = FakeGateway(glossary_script=[no_senses, no_citations])
 
-    with pytest.raises(RejectedOutputError, match="a sense of 'LAT' has no citations"):
+    with pytest.raises(RejectedOutputError, match="a sense of 'LAT' has no citations") as error:
         compile_files(tmp_path, BATHYMETRY_CORPUS, gateway)
+    assert f"'LAT': '{unknown}' is not a citable section ID" in str(error.value)
     rerun = gateway.of_type(WriteGlossary)[1]
     assert rerun.feedback is not None and "entry 'LAT' has no senses" in rerun.feedback
 

@@ -579,11 +579,13 @@ makes one provider call at a time, so the limit bounds them together. Results
 are gathered in submission order, and the first failure of any task cancels
 the tasks not yet started. Every generating step goes through
 `generate_checked`: run, validate, rerun once with the rejections appended to
-the request, then raise `RejectedOutputError`. Only three outcomes reduce the
-output without failing, and the build report counts each: an observation or
-feedback lesson whose quote is still unlocated after its rerun, a glossary
+the request, then raise `RejectedOutputError`. Only four outcomes reduce the
+output without failing. The build report counts three of them: an observation
+or feedback lesson whose quote is still unlocated after its rerun, a glossary
 definition the support check does not confirm, and a feedback lesson it does
-not confirm.
+not confirm. The fourth, a glossary citation still unmatched after its rerun
+(with a sense or term it leaves without citations), is counted only in the
+`build` output.
 
 Every induction prompt, instructions and request text together, stays within
 90,000 characters (`MAX_PROMPT_CHARS`, about 30k tokens) on a corpus of any
@@ -862,7 +864,8 @@ note verbatim. No step caps how many deliverable types a corpus has.
    citations. Conflicting meanings are separate senses. Validation requires
    one entry per term given, at least one sense and one citation per sense,
    citations that resolve to citable sections, and the entry's own term or
-   one of the aliases it publishes, as whole words, in every cited section; an
+   one of the aliases it publishes, as whole words, in every cited section
+   (rejections reduce the answer as described below); an
    entry's aliases are stripped, one per folded form and sorted. A form also
    occurs where it ends right before a footnote reference (`clay` plus
    superscript 5 holds `clay`). That needs a document read from rendered
@@ -900,7 +903,12 @@ note verbatim. No step caps how many deliverable types a corpus has.
    to Han, other kana, a Latin letter or a digit, stays unmatched, and so does
    a form before a real particle followed by hiragana (`をお選び`). The
    occurrence snippets in the request and the check for another term's form
-   in a quote still use plain whole-word matches. A rejected citation
+   in a quote still use plain whole-word matches. When other citations of
+   the same sense hold a form the entry publishes, a rejected citation tells
+   the writer to remove it without a replacement and names up to three of
+   those citations, in the sense's order, to keep; the sense keeps its
+   definition only if they establish it. The check already matched
+   them, so no other section is searched. Otherwise a rejected citation
    normally tells the writer to cite where the term occurs or to
    publish the form used there as an alias. In two cases it instead names up
    to three sections where the entry may cite the term, each with a
@@ -909,13 +917,28 @@ note verbatim. No step caps how many deliverable types a corpus has.
    the request showed for the term holds it. The named sections hold a form
    the entry publishes, or else an alias of the term that the rejection says
    to publish. Every form of another given term is forbidden as an alias, and
-   the rejection names at most three of them. An entry whose forms belong to
+   the rejection, either kind, names at most three of those found in the term's
+   quote from the cited section. An entry whose forms belong to
    several given terms is rejected with up to three of those forms and the
    term owning each. When the entry's own term is one of the given terms, the
    rejection also names up to three of that term's given aliases that the
    entry published only in parts, such as a compound alias split at its
-   comma, to be published whole. Then `check_definitions`
-   asks the Decisions API whether the cited sections establish each
+   comma, to be published whole. Missing, duplicate, shared and unknown
+   terms, an entry without senses and a sense drafted without citations
+   reject the answer, also after the rerun. A cited ID that is no citable
+   section, or whose section holds none of the entry's forms, is the one
+   rejection that reduces the rerun's answer instead (`Checked.reduce`): it
+   is dropped, a sense left without citations is dropped, and an entry left
+   without senses is dropped, even when it is the batch's only entry. Matching
+   is not relaxed for this. `GlossaryOmissions` counts the distinct dropped
+   IDs per sense, the dropped senses and the dropped terms, counting the
+   citations and senses of a dropped term too. Only the answer the build keeps
+   is counted: a rerun that fixes every citation drops nothing. `build` prints
+   the counts after the snapshot is written, on a line of their own after the
+   build report. The snapshot does not store them, so `inspect` and the MCP
+   tools cannot show them later. The stored glossary still holds only
+   verified citations, so its meaning, and schema `7.0`, are unchanged. Then `check_definitions`
+   asks the Decisions API whether the kept cited sections establish each
    definition; below 0.5 or refused, the definition becomes `null` and is
    counted. `unsupported_definitions` counts proposed definitions demoted by
    this check, not senses the generator already left null.
