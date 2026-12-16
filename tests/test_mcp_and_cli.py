@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import errno
 import gzip
 import hashlib
 import io
@@ -14,7 +15,7 @@ import sqlite3
 import subprocess
 import sys
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -1713,6 +1714,103 @@ def test_remote_startup_publishes_the_pinned_snapshot_and_reuses_it_without_the_
     assert published.stat().st_mode & 0o777 == 0o600
 
 
+# Linux's value, used when this Python build lacks the constant.
+LINUX_POSIX_FADV_DONTNEED = 4
+
+
+def _simulate_page_cache_advice(
+    monkeypatch: pytest.MonkeyPatch, advise: Callable[..., None]
+) -> None:
+    """Replace `os.posix_fadvise` with `advise`, adding it and `POSIX_FADV_DONTNEED` when this
+    Python build lacks them, so the advice paths run on any Linux Python."""
+    monkeypatch.setattr(os, "posix_fadvise", advise, raising=False)
+    dontneed = getattr(os, "POSIX_FADV_DONTNEED", LINUX_POSIX_FADV_DONTNEED)
+    monkeypatch.setattr(os, "POSIX_FADV_DONTNEED", dontneed, raising=False)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="page cache advice is Linux-only")
+def test_remote_startup_advises_dropping_the_snapshot_page_cache_before_serving(
+    remote_snapshot: bytes,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    settings = _remote_settings(remote_snapshot, tmp_path)
+    events: list[object] = []
+    descriptors: list[int] = []
+
+    def advise(descriptor: int, offset: int, length: int, advice: int) -> None:
+        descriptors.append(descriptor)
+        events.append((os.fstat(descriptor).st_ino, offset, length, advice))
+
+    def serve(app: ASGIApp, port: int) -> None:
+        # Still open while serving: closing it would drop the catalog's SQLite locks.
+        events.append(("served", os.fstat(descriptors[-1]).st_ino))
+
+    _simulate_page_cache_advice(monkeypatch, advise)
+    caplog.set_level(logging.INFO)
+    for store in (FakeObjectStore(remote_snapshot), FakeObjectStore(b"must not be fetched")):
+        serve_remote(settings, store, serve)
+        with pytest.raises(OSError):
+            os.fstat(descriptors[-1])
+
+    # The whole published file, after the fresh download and again after the verified reuse.
+    inode = (tmp_path / settings.pin.file_name).stat().st_ino
+    whole_file = (inode, 0, 0, os.POSIX_FADV_DONTNEED)
+    assert events == [whole_file, ("served", inode), whole_file, ("served", inode)]
+    assert caplog.text.count("advised the kernel that its cached pages are not needed") == 2
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="page cache advice is Linux-only")
+@pytest.mark.parametrize(
+    "case", ["second link", "advice refused", "not linux", "no posix_fadvise", "no DONTNEED"]
+)
+def test_remote_startup_serves_without_page_cache_advice_when_it_cannot_give_it(
+    remote_snapshot: bytes,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    case: str,
+) -> None:
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    settings = _remote_settings(remote_snapshot, cache)
+    published = prepare_pinned_snapshot(settings.pin, FakeObjectStore(remote_snapshot), cache)
+    advised: list[tuple[int, ...]] = []
+
+    def advise(*arguments: int) -> None:
+        advised.append(arguments)
+        if case == "advice refused":
+            raise OSError(errno.ESPIPE, os.strerror(errno.ESPIPE))
+
+    _simulate_page_cache_advice(monkeypatch, advise)
+    if case == "second link":
+        os.link(published, tmp_path / "another-name.db")
+    if case == "not linux":
+        monkeypatch.setattr(sys, "platform", "darwin")
+    if case == "no posix_fadvise":
+        monkeypatch.delattr(os, "posix_fadvise")
+    if case == "no DONTNEED":
+        monkeypatch.delattr(os, "POSIX_FADV_DONTNEED")
+    caplog.set_level(logging.INFO)
+    started: list[int] = []
+
+    serve_remote(settings, FakeObjectStore(b"must not be fetched"), lambda _, p: started.append(p))
+
+    assert started == [8000]
+    assert len(advised) == (1 if case == "advice refused" else 0)
+    assert "advised the kernel" not in caplog.text
+    warning = {
+        "second link": "no page cache advice: the file has other links",
+        "advice refused": f"no page cache advice: {os.strerror(errno.ESPIPE)}",
+    }.get(case)
+    if warning is None:
+        assert "page cache" not in caplog.text
+    else:
+        assert warning in caplog.text
+    assert str(tmp_path) not in caplog.text
+
+
 def test_remote_log_keeps_startup_records_and_withholds_caller_input(
     remote_snapshot: bytes, tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -1794,9 +1892,13 @@ def test_remote_startup_fails_closed_on_a_bad_transfer(
     assert store.served <= len(remote_snapshot) + 65_536
 
 
-def test_remote_startup_refuses_pinned_bytes_that_are_not_a_snapshot(tmp_path: Path) -> None:
+def test_remote_startup_refuses_pinned_bytes_that_are_not_a_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     data = b"SQLite format 3\0 but nothing else"
     started: list[int] = []
+    # Page cache advice follows a successful open, so a file the catalog refuses gets none.
+    monkeypatch.setattr(os, "posix_fadvise", lambda *_: pytest.fail("advised"), raising=False)
 
     with pytest.raises(SnapshotIntegrityError):
         serve_remote(

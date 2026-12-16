@@ -27,6 +27,14 @@ Unlike the local server, which runs on your own machine, the remote server has h
 
 The token is the only access control. Anyone with it can read the whole snapshot through the tools and, when the service has an OpenAI key, make embedding calls billed to that key. There is one token per service, with no per-user scopes. Treat it as you would a read credential for the documents themselves.
 
+## Memory after startup
+
+Downloading the snapshot, or checking the digest of a cached copy, reads the whole file. Linux keeps the data it read in its page cache, and a container host such as Railway counts that cache toward the service's memory. So on Linux, once the snapshot is open and before the server accepts connections, the server tells the kernel that it no longer needs the cached pages of the snapshot file. This is advice: the kernel usually drops those pages, but it may keep some, and the server does not check how much memory was freed.
+
+The trade-off is a cold start for reads. When the kernel drops the pages, the first requests that touch a part of the snapshot read it from disk again, so they can be slower than later requests, which find those pages cached. Pages that requests read stay cached and count toward memory again. The server gives the advice only once, at startup.
+
+The step changes nothing about which file is served or how it is checked. The server skips it on systems other than Linux and when its Python build does not offer the advice call. It also skips it, with a warning, when the snapshot file also has another name (a hard link) or was replaced after it was opened. If the kernel refuses the advice, the server logs a warning and serves as usual.
+
 ## Settings
 
 | Variable | Required | Meaning |
@@ -76,7 +84,7 @@ Attach only a repository you trust, and prefer a SHA link to a commit you have r
 
 ## Logs
 
-The server's own messages report startup: which snapshot digest was fetched or reused from the cache, and the port it serves on. Messages from the libraries it uses can quote request content, such as the text of a failed tool call or a rejected `Host` header, so the remote server shows only their logger name, level and error type, followed by `message withheld`. A storage failure is reported by category, such as "the object does not exist (NoSuchKey)" or "the storage endpoint timed out", never with the storage service's own message. Startup errors do not name local paths. If the pinned file is not a snapshot this version can serve, the error says only that; run `arkive-rag inspect` on a copy of the file to see why. An unexpected failure at startup prints only the error type, with no traceback.
+The server's own messages report startup: which snapshot digest was fetched or reused from the cache, whether it advised the kernel to drop the page cache left by startup, and the port it serves on. Messages from the libraries it uses can quote request content, such as the text of a failed tool call or a rejected `Host` header, so the remote server shows only their logger name, level and error type, followed by `message withheld`. A storage failure is reported by category, such as "the object does not exist (NoSuchKey)" or "the storage endpoint timed out", never with the storage service's own message. Startup errors do not name local paths. If the pinned file is not a snapshot this version can serve, the error says only that; run `arkive-rag inspect` on a copy of the file to see why. An unexpected failure at startup prints only the error type, with no traceback.
 
 The server writes no request log. The local `arkive-rag serve` command keeps its usual logging.
 

@@ -12,6 +12,7 @@ import hmac
 import logging
 import os
 import re
+import stat
 import sys
 import tempfile
 import urllib.parse
@@ -408,11 +409,15 @@ def serve_remote(
 
     `run_server` is called only once the catalog is open, and the catalog closes when it
     returns. Without `ARKIVE_SNAPSHOT_DIR` the snapshot lives in a private temporary directory
-    removed on exit.
+    removed on exit. On Linux, once the catalog is open, the kernel is advised that the page
+    cache the download or digest check left behind is no longer needed.
     """
     with _snapshot_directory(settings.snapshot_dir) as directory:
         path = prepare_pinned_snapshot(settings.pin, store, directory)
-        with TopicCatalog([path]) as catalog:
+        sha256 = settings.pin.sha256
+        with _snapshot_descriptor(path, sha256) as descriptor, TopicCatalog([path]) as catalog:
+            if descriptor is not None:
+                _advise_page_cache_unneeded(descriptor, path, sha256)
             # The catalog never changes while serving, so there is nothing to subscribe to.
             server = create_mcp_server(
                 catalog,
@@ -431,6 +436,63 @@ def _snapshot_directory(configured: Path | None) -> Iterator[Path]:
         return
     with tempfile.TemporaryDirectory(prefix="arkive-snapshot-") as directory:
         yield Path(directory)
+
+
+@contextmanager
+def _snapshot_descriptor(path: Path, sha256: str) -> Iterator[int | None]:
+    """A read-only descriptor of the published snapshot when page cache advice is available
+    (Linux, with `os.posix_fadvise` and `POSIX_FADV_DONTNEED`), else None.
+
+    It is opened before the catalog and closed after it: closing any descriptor of a file
+    drops every POSIX lock this process holds on it, including the read locks of SQLite's
+    connection to the same file. `O_NONBLOCK` keeps this open from blocking when a FIFO has
+    been swapped in under the name.
+    """
+    if not (
+        sys.platform == "linux"
+        and hasattr(os, "posix_fadvise")
+        and hasattr(os, "POSIX_FADV_DONTNEED")
+    ):
+        yield None
+        return
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError as exc:
+        logger.warning("snapshot %s: no page cache advice: %s", sha256, exc.strerror)
+        yield None
+        return
+    try:
+        yield descriptor
+    finally:
+        os.close(descriptor)
+
+
+def _advise_page_cache_unneeded(descriptor: int, path: Path, sha256: str) -> None:
+    """Advise the kernel that the cached pages of the open snapshot are no longer needed.
+
+    Downloading or rehashing the file reads all of it, and a container's memory limit counts
+    those cached pages. The kernel may drop them or keep some; nothing checks which. Only a
+    regular file with no other name, still named by `path`, is advised, so the advice never
+    reaches another file. A failure is logged and serving goes on unchanged.
+    """
+    try:
+        opened = os.fstat(descriptor)
+        named = os.stat(path, follow_symlinks=False)
+        if not (
+            stat.S_ISREG(opened.st_mode)
+            and opened.st_nlink == 1
+            and os.path.samestat(opened, named)
+        ):
+            logger.warning(
+                "snapshot %s: no page cache advice: the file has other links or was replaced",
+                sha256,
+            )
+            return
+        os.posix_fadvise(descriptor, 0, 0, os.POSIX_FADV_DONTNEED)
+    except OSError as exc:
+        logger.warning("snapshot %s: no page cache advice: %s", sha256, exc.strerror)
+        return
+    logger.info("snapshot %s: advised the kernel that its cached pages are not needed", sha256)
 
 
 def run_uvicorn(app: ASGIApp, port: int) -> None:
