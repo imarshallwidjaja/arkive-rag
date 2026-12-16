@@ -2884,6 +2884,37 @@ def locate_quote(
     return None
 
 
+# Opening quotation marks and the closing mark each pairs with.
+_QUOTATION_MARKS = {
+    '"': '"',
+    "\u201c": "\u201d",
+    "\u201e": "\u201c",
+    "\u2018": "\u2019",
+    "\u00ab": "\u00bb",
+}
+
+
+def locate_comma_closed_quotation(
+    quote: str, sections: Sequence[BatchSection]
+) -> tuple[str, int] | None:
+    """`quote` as the source writes it when the source closes it with a comma inside its
+    quotation marks, and the ordinal of the first section whose stored text contains that
+    exact text: a quote copied from a list of quoted items such as `"A," "B,"` drops the
+    comma. `quote` must be one quotation enclosed in one matched pair of marks, holding a word
+    and neither mark, and the source must hold it with nothing changed but that comma."""
+    closing = _QUOTATION_MARKS.get(quote[:1])
+    if closing is None or quote[-1] != closing:
+        return None
+    body = quote[1:-1]
+    if quote[0] in body or closing in body or not re.search(r"\w", body):
+        return None
+    candidate = f"{quote[:-1]},{closing}"
+    for section in sections:
+        if candidate in section.source:
+            return candidate, section.ordinal
+    return None
+
+
 @dataclass(frozen=True)
 class LocatedBatch:
     """One batch's observations with every quote located; `discarded` counts dropped ones."""
@@ -2899,7 +2930,9 @@ def locate_batch(
 ) -> Checked[LocatedBatch]:
     """Locate every quote of a batch in that batch's sections: a term's anywhere in a section,
     an attribute's only outside its asides, since a comment, tracked change, speaker note or
-    figure description does not state what the document says about itself.
+    figure description does not state what the document says about itself. A term's quote
+    found nowhere is located by `locate_comma_closed_quotation` when the source holds it
+    closed with a comma, and the term keeps the source's text as its quote.
 
     Unlocated quotes and attributes with a blank name or value are rejections; a kept
     attribute's name and value are stripped. Keeping the located observations and discarding
@@ -2929,16 +2962,19 @@ def locate_batch(
             continue
         attributes.append(LocatedAttribute(name=name, value=value, section_ordinal=ordinal))
     for term in draft.terms:
-        ordinal = locate_quote(term.quote, sections)
+        quote, ordinal = term.quote, locate_quote(term.quote, sections)
         if ordinal is None:
-            unlocated.append(term.quote)
-            continue
+            recovered = locate_comma_closed_quotation(term.quote, sections)
+            if recovered is None:
+                unlocated.append(term.quote)
+                continue
+            quote, ordinal = recovered
         terms.append(
             TermObservation(
                 term=term.term,
                 kind=term.kind,
                 aliases=tuple(term.aliases),
-                quote=term.quote,
+                quote=quote,
                 defines=term.defines,
                 section_ordinal=ordinal,
             )

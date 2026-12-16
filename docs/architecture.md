@@ -486,6 +486,15 @@ moved. Each PDF, Word and PowerPoint file follows one path:
    section's ordinal; an attribute's quote counts only outside the section's
    asides (`without_asides`), because a comment, tracked change, speaker note
    or figure description does not state what the document says about itself.
+   A term quote that no section contains this way gets one more exact test
+   (`locate_comma_closed_quotation`): when the quote is one quotation in one
+   matched pair of marks (straight or curly double quotes, low-9 double
+   quotes, curly single quotes or guillemets) holding a word and neither mark,
+   and the stored text of a batch section contains the same quote character
+   for character with a comma before the closing mark, as in a list of quoted
+   items such as `"A," "B,"`, the term is located in the first such section
+   and keeps that source text as its quote. Nothing is folded or stripped in
+   this test, and attribute quotes never get it.
    A located attribute (`LocatedAttribute`) keeps its name, value and section
    ordinal. Unlocated quotes get one rerun that names them. After
    the rerun, observations whose quote is still unlocated are discarded and

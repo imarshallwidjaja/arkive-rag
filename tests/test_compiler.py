@@ -2050,6 +2050,59 @@ def test_attribute_quotes_are_located_outside_asides_and_carry_their_section() -
     assert locate_quote("Status: Draft only", sections) == 2
 
 
+COMMA_CLOSED_SECTIONS = (
+    shown(1, "Cover", "The cover reads \u201cNORTH BASIN,\u201d in capitals."),
+    shown(
+        2,
+        "Signage",
+        "> **[Visual \u2014 Page 2: Gauge board]**\n> Labels read \u201cTIDE GAUGE NORTH,\u201d"
+        " \u00abLAT DATUM,\u00bb \u201cBENCH 4.\u201d and \u201cSTATION \u201cB\u201d,\u201d",
+    ),
+    shown(3, "Datum", "The board names \u201cTIDE GAUGE NORTH\u201d in full."),
+)
+
+
+@pytest.mark.parametrize(
+    ("quote", "located"),
+    [
+        # A quotation the source closes with a comma inside its marks is located as that text.
+        ("\u00abLAT DATUM\u00bb", ("\u00abLAT DATUM,\u00bb", 2)),
+        ("\u201cNORTH BASIN\u201d", ("\u201cNORTH BASIN,\u201d", 1)),
+        # Ordinary location in any section comes first, so the later exact match wins.
+        ("\u201cTIDE GAUGE NORTH\u201d", ("\u201cTIDE GAUGE NORTH\u201d", 3)),
+        # Mismatched, missing or nested marks, other text and other punctuation stay unlocated.
+        ("\u201cLAT DATUM\u00bb", None),
+        ("LAT DATUM\u00bb", None),
+        ("\u201cSTATION \u201cB\u201d\u201d", None),
+        ("\u00ablat datum\u00bb", None),
+        ("\u00abLAT DATUMS\u00bb", None),
+        ("\u201cBENCH 4\u201d", None),
+        ("\u201c \u201d", None),
+    ],
+)
+def test_a_term_quote_closed_with_a_comma_in_the_source_is_located_verbatim(
+    quote: str, located: tuple[str, int] | None
+) -> None:
+    checked = locate_batch(draft(quote), COMMA_CLOSED_SECTIONS, rerun_of_unlocated=False)
+
+    if located is None:
+        assert checked.result is None
+        assert checked.rejections == (f"quote not found verbatim in the sections: {quote!r}",)
+    else:
+        assert checked.rejections == () and checked.result is not None
+        assert [(t.quote, t.section_ordinal) for t in checked.result.terms] == [located]
+
+
+def test_an_attribute_quote_closed_with_a_comma_in_the_source_stays_unlocated() -> None:
+    checked = locate_batch(
+        draft(attributes=["\u201cNORTH BASIN\u201d"]),
+        COMMA_CLOSED_SECTIONS,
+        rerun_of_unlocated=False,
+    )
+
+    assert checked.result is None
+
+
 def test_percentages_and_short_values_with_units_are_fidelity_anchors() -> None:
     native = "1. Cover 60% of the bed\n2 Sensitivity 9.7 pm/°C at 10 mm and 12 % slope\n3 items"
 
