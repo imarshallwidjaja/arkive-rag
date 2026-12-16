@@ -1345,13 +1345,29 @@ document; that each section's stored tables are exactly the tables
 from 1), so stored rows cannot contradict `read_section`; that each table's
 pages and heading path follow its section, its rows are numbered from 1 to
 `row_count` with `column_count` cells, and `table_rows_fts` holds every
-index entry exactly once with the text the row holds. It loads the
-facets, aliases, document-to-facets map, sections, families and recurring units
-once, with chunk metadata and the embedding matrix. `list_topics` and
-`arkive-rag inspect` report the fingerprint and version; `inspect` also prints
-the facets, glossary, deliverable types, version families of two or more
-documents, feedback lessons, the number of recurring units, build settings,
-build report and each document's `sha256` and section count.
+index entry exactly once with the text the row holds.
+
+The reader keeps the facets, aliases, document-to-facets map, document
+summaries, sections, families and recurring units in memory. It counts citable
+documents, facet coverage, deliverable types and reviews once while validating
+the document roles. It stores the original section Markdown as UTF-8 and
+decodes it when needed. After validating
+every document attribute, it keeps the count per document. A document lookup
+or listing reads the selected documents' attributes in one indexed query.
+The Python `document` and `list_documents` methods return every attribute.
+
+`open` checks that every embedding is a BLOB of the recorded float32 width
+before it allocates one matrix. It sorts chunk IDs and ordinals separately
+from the vectors, then streams each vector into its assigned row by chunk ID.
+The reader keeps the chunk, document and section IDs for ranking. `search`
+and `rank_channels` fetch the selected chunks' display fields in one indexed
+query per request. All three channels share that query.
+
+`list_topics` and `arkive-rag inspect` report the fingerprint and version.
+`inspect` also prints the facets, glossary, deliverable types, version
+families of two or more documents, feedback lessons, the number of recurring
+units, build settings, build report and each document's `sha256` and section
+count.
 
 ## Private corpus and eval versioning
 
@@ -1389,6 +1405,11 @@ local packs are not staged by accident.
   ranking adds `1 / (60 + rank)` to a chunk's score), each taking its top 300
   chunks (`CHANNEL_DEPTH`):
   - BM25 over `chunks_fts`, weighting content 10 and breadcrumb 2.
+    The reader streams matching chunk IDs and scores from the index. It looks
+    up each chunk's document in memory and applies the scope before retaining
+    the best 300 matches. This keeps the pages containing embeddings out of
+    the lexical scan. Drafting uses the same ID lookup for rare words and
+    stops checking a word once too many eligible families hold it.
     `build_fts5_query` quotes every letter-and-digit token (`_` separates
     tokens, as in the `unicode61` tokenizer) and adds adjacent-token phrases,
     so user text such as `Sentinel-2`, `C12-SUM(C13:C15)` or `NOT` can never be
@@ -1396,7 +1417,13 @@ local packs are not staged by accident.
     dropped when at least two other tokens remain, and a phrase of two filler
     words is never added.
   - Exact cosine similarity between the query vector and every chunk that
-    passes the filters.
+    passes the filters. Each ranking uses one float32 matrix-vector product
+    in document and chunk order. Changing the shape of the product can change
+    the scores of near ties. The matrix stores chunks of documents with no
+    `superseded_by` first, so the default search reads a contiguous view.
+    For a noncontiguous selection, a separate lock limits each snapshot to
+    one temporary matrix copy at a time. This lock covers only the copy and
+    multiplication.
 
   Ties break on cosine similarity, then document path order and chunk ordinal.
   `rank_channels` returns the top `top_k` of each channel and of the fusion
@@ -1439,7 +1466,10 @@ local packs are not staged by accident.
 - **grep** is a literal, case-insensitive line search over section Markdown.
   Pattern and text are compared by `fold_text` (NFKC, Unicode dashes as `-`,
   case-folded), so `2016-2017` finds `2016–2017` and `km2` finds `km²`. A
-  snippet is at most 400 characters of the line, centred on the first match.
+  section's folded lines are stored together as UTF-8. When the pattern occurs
+  in that buffer, `grep` checks each original line separately so a match
+  cannot span two lines. A snippet is at most 400 characters of the line,
+  centred on the first match.
   When the line is a body row of a table, the snippet starts with the header
   row line of that table (`passages.table_header_lines`, by line position, so
   identical rows of two tables keep their own headers), cut to 200
@@ -1793,7 +1823,11 @@ Startup, in `serve_remote`:
    directory. Any failure removes the partial file. Without
    `ARKIVE_SNAPSHOT_DIR` the directory is a temporary one removed on exit.
 4. `TopicCatalog` opens the file with `TopicSnapshot.open`, the same integrity
-   check as local serving. The server loads any public GitHub skills configured
+   check as local serving. On Linux, the server opens a read-only descriptor
+   for the verified snapshot before the catalog, issues `POSIX_FADV_DONTNEED`
+   once after the catalog opens (best effort: the kernel may retain pages),
+   and closes the descriptor after the catalog to preserve SQLite's process
+   locks. The server loads any public GitHub skills configured
    by `ARKIVE_SKILL_URLS` before it starts the listener (uvicorn on
    `0.0.0.0:$PORT`, lifespan on, no access log, no proxy headers, no server
    header).

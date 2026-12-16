@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import errno
+import heapq
 import json
 import os
 import re
@@ -12,8 +13,10 @@ import tempfile
 import threading
 import unicodedata
 import urllib.parse
+from bisect import bisect_left
 from collections import Counter
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from itertools import islice, pairwise
@@ -668,35 +671,34 @@ def _snippet(line: str, needle: str, table_header: str | None = None) -> str:
     return f"{'...' if start else ''}{line[start:end]}{'...' if end < len(line) else ''}"
 
 
-_HIT_COLUMNS = """c.chunk_id, c.doc_id, c.section_id, c.kind, d.title AS doc_title,
-    s.heading_path, c.page_start, c.page_end, c.content"""
-_SECTION_COLUMNS = """s.section_id, s.doc_id, d.title AS doc_title, s.heading_path,
-    s.page_start, s.page_end"""
-_FROM_CHUNKS = """FROM chunks c JOIN sections s ON s.section_id = c.section_id
-    JOIN documents d ON d.doc_id = c.doc_id"""
+_ATTRIBUTES = "SELECT doc_id, ordinal, name, value, section_id FROM document_attributes"
+_HIT_COLUMNS = "chunk_id, kind, page_start, page_end, content"
 
 
-@dataclass(frozen=True)
-class _GrepSection:
-    fields: dict[str, Any]
-    section_id: str
+@dataclass(frozen=True, slots=True)
+class _Chunk:
+    chunk_id: str
     doc_id: str
-    lines: tuple[str, ...]
-    normalized: tuple[str, ...]
-    # The header row line of the table each table body line belongs to, by line index.
-    table_headers: dict[int, str]
+    section_id: str
+    matrix_row: int
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class _SectionRow:
     section_id: str
     doc_id: str
     ordinal: int
     heading_path: str
+    display_heading: str
     level: int
     page_start: int
     page_end: int
-    markdown: str
+    markdown_utf8: bytes
+    folded: bytes
+
+    @property
+    def markdown(self) -> str:
+        return self.markdown_utf8.decode()
 
 
 @dataclass(frozen=True)
@@ -857,6 +859,7 @@ class TopicSnapshot:
     def __init__(self, db: sqlite3.Connection, path: Path) -> None:
         self._db = db
         self._lock = threading.Lock()
+        self._gather_lock = threading.Lock()
         self.path = path
         tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
         meta = (
@@ -901,9 +904,9 @@ class TopicSnapshot:
             " doc_date_basis, deliverable_type, summary, page_count, is_curator_note,"
             " is_feedback, feedback_for_json, family_id, version_status, superseded_by"
             " FROM documents ORDER BY ordinal"
-        ).fetchall()
+        )
         self._documents = {r["doc_id"]: self._document_info(path, r) for r in documents}
-        self._ordinal = {r["doc_id"]: i for i, r in enumerate(documents)}
+        self._ordinal = {doc_id: i for i, doc_id in enumerate(self._documents)}
         self.corpus_fingerprint = corpus_fingerprint(
             (d.rel_path, d.sha256) for d in self._documents.values()
         )
@@ -912,61 +915,70 @@ class TopicSnapshot:
                 f"{path}: recorded corpus_fingerprint {meta['corpus_fingerprint']} does not match"
                 f" its documents ({self.corpus_fingerprint})"
             )
-        sections = [
-            _SectionRow(**dict(r))
-            for r in db.execute(
-                "SELECT s.section_id, s.doc_id, s.ordinal, s.heading_path, s.level,"
-                " s.page_start, s.page_end, s.markdown FROM sections s"
-                " JOIN documents d ON d.doc_id = s.doc_id ORDER BY d.ordinal, s.ordinal"
-            )
-        ]
-        self._sections = {s.section_id: s for s in sections}
+        self._sections: dict[str, _SectionRow] = {}
         self._doc_sections: dict[str, list[_SectionRow]] = {}
-        for section in sections:
+        for row in db.execute(
+            "SELECT s.section_id, s.doc_id, s.ordinal, s.heading_path, s.level,"
+            " s.page_start, s.page_end, s.markdown FROM sections s"
+            " JOIN documents d ON d.doc_id = s.doc_id ORDER BY d.ordinal, s.ordinal"
+        ):
+            fields = dict(row)
+            markdown = fields.pop("markdown")
+            section = _SectionRow(
+                **fields,
+                display_heading=heading_context(row["heading_path"]),
+                markdown_utf8=markdown.encode(),
+                folded=fold_text(markdown).encode(),
+            )
+            self._sections[section.section_id] = section
             self._doc_sections.setdefault(section.doc_id, []).append(section)
         self._load_families()
         self._load_attributes(db)
         self._load_knowledge(db)
         self._load_tables(db)
-        # Chunks and sections load in path order (document ordinal, then their own ordinal),
-        # the order `list_documents` gives. A chunk's row index is its tie-break in every
-        # ranking, so ties never fall to the hash order of document IDs.
-        rows = db.execute(
-            f"SELECT {_HIT_COLUMNS}, c.embedding {_FROM_CHUNKS} ORDER BY d.ordinal, c.ordinal"
-        ).fetchall()
-        # Hits show the title and heading path cut, as every other result does.
-        self._hits = [
-            {k: v for k, v in dict(row).items() if k != "embedding"}
-            | {
-                "doc_title": _clipped(row["doc_title"], TITLE_CHARS),
-                "heading_path": heading_context(row["heading_path"]),
-            }
-            for row in rows
-        ]
-        self._hit_index = {hit["chunk_id"]: i for i, hit in enumerate(self._hits)}
+        self._load_chunks(db)
+
+    def _load_chunks(self, db: sqlite3.Connection) -> None:
+        """Rank in path order, but store current vectors together for a copy-free default search."""
         dim = self.embedding_dimensions
-        if any(len(row["embedding"]) != dim * 4 for row in rows):
-            raise SnapshotIntegrityError(f"{path}: an embedding does not have {dim} dimensions")
-        vectors = b"".join(row["embedding"] for row in rows)
-        self._matrix = np.frombuffer(vectors, dtype=np.float32).reshape(len(rows), dim)
-        self._grep_sections = [
-            _GrepSection(
-                {
-                    "section_id": s.section_id,
-                    "doc_id": s.doc_id,
-                    "doc_title": _clipped(self._documents[s.doc_id].title, TITLE_CHARS),
-                    "heading_path": heading_context(s.heading_path),
-                    "page_start": s.page_start,
-                    "page_end": s.page_end,
-                },
-                s.section_id,
-                s.doc_id,
-                tuple(lines := s.markdown.split("\n")),
-                tuple(fold_text(line) for line in lines),
-                table_header_lines(lines),
+        # Check every length before allocating. Selecting even length(embedding) in the window
+        # query would send the whole BLOB through SQLite's sorter.
+        shapes = db.execute("SELECT DISTINCT typeof(embedding), length(embedding) FROM chunks")
+        if any(storage != "blob" or size != dim * 4 for storage, size in shapes):
+            raise SnapshotIntegrityError(
+                f"{self.path}: an embedding does not have {dim} dimensions"
             )
-            for s in sections
-        ]
+        self._chunks: list[_Chunk] = []
+        for row in db.execute(
+            "SELECT c.chunk_id, c.doc_id, c.section_id,"
+            " row_number() OVER (ORDER BY d.superseded_by IS NOT NULL, d.ordinal, c.ordinal) - 1"
+            " AS matrix_row"
+            " FROM chunks c JOIN documents d ON d.doc_id = c.doc_id ORDER BY d.ordinal, c.ordinal"
+        ):
+            # Search later serializes these IDs to JSON and matches them as text.
+            if not isinstance(row["chunk_id"], str):
+                raise SnapshotIntegrityError(
+                    f"{self.path}: a chunk id is not text: {row['chunk_id']!r}"
+                )
+            self._chunks.append(
+                _Chunk(
+                    row["chunk_id"],
+                    self._documents[row["doc_id"]].doc_id,
+                    self._sections[row["section_id"]].section_id,
+                    row["matrix_row"],
+                )
+            )
+        self._matrix = np.empty((len(self._chunks), dim), dtype=np.float32)
+        pending = {c.chunk_id: c.matrix_row for c in self._chunks}
+        # Decode the display columns at open as well, so invalid text still fails here.
+        for row in db.execute(f"SELECT {_HIT_COLUMNS}, embedding FROM chunks"):
+            self._matrix[pending.pop(row["chunk_id"])] = np.frombuffer(
+                row["embedding"], dtype=np.float32
+            )
+        if pending:
+            raise SnapshotIntegrityError(f"{self.path}: missing chunk embeddings")
+        self._matrix.flags.writeable = False
+        self._chunk_index = {c.chunk_id: i for i, c in enumerate(self._chunks)}
 
     def _document_info(self, path: Path, row: sqlite3.Row) -> DocumentInfo:
         """One `documents` row as a DocumentInfo. A calendar date and its basis come together,
@@ -1000,7 +1012,7 @@ class TopicSnapshot:
                 "is_feedback": bool(fields.pop("is_feedback")),
                 "feedback_for_types": _TYPES.validate_json(fields.pop("feedback_for_json")),
                 "facets": self.facets_of(row["doc_id"]),
-                # Filled by `_load_attributes` once every document and section is loaded.
+                # `_load_attributes` records omitted counts for these in-memory summaries.
                 "superseded_doc_ids": [],
                 "attributes": [],
             }
@@ -1111,30 +1123,25 @@ class TopicSnapshot:
                 raise SnapshotIntegrityError(f"{self.path}: version family {family_id}: {problem}")
         self._families = families
 
-    def _load_attributes(self, db: sqlite3.Connection) -> None:
-        """Each document's verified attributes, each with a nonblank name and value, numbered
-        from 1 in card order and each in a section of its own document, and the family members
-        each document supersedes, in path order."""
-        attributes: dict[str, list[DocumentAttribute]] = {}
-        for r in db.execute(
-            "SELECT doc_id, ordinal, name, value, section_id FROM document_attributes"
-            " ORDER BY doc_id, ordinal"
-        ):
-            held = attributes.setdefault(r["doc_id"], [])
-            section = self._sections.get(r["section_id"])
-            if r["ordinal"] != len(held) + 1 or section is None or section.doc_id != r["doc_id"]:
-                raise SnapshotIntegrityError(
-                    f"{self.path}: attribute {r['ordinal']} of {r['doc_id']} is out of order or"
-                    f" cites {r['section_id']!r}, which is not a section of that document"
-                )
-            if not r["name"].strip() or not r["value"].strip():
-                raise SnapshotIntegrityError(
-                    f"{self.path}: attribute {r['ordinal']} of {r['doc_id']} has a blank name"
-                    " or value"
-                )
-            held.append(
-                DocumentAttribute(name=r["name"], value=r["value"], section_id=section.section_id)
+    def _attribute(self, r: sqlite3.Row, ordinal: int) -> DocumentAttribute:
+        section = self._sections.get(r["section_id"])
+        if r["ordinal"] != ordinal or section is None or section.doc_id != r["doc_id"]:
+            raise SnapshotIntegrityError(
+                f"{self.path}: attribute {r['ordinal']} of {r['doc_id']} is out of order or"
+                f" cites {r['section_id']!r}, which is not a section of that document"
             )
+        if not r["name"].strip() or not r["value"].strip():
+            raise SnapshotIntegrityError(
+                f"{self.path}: attribute {r['ordinal']} of {r['doc_id']} has a blank name or value"
+            )
+        return DocumentAttribute(name=r["name"], value=r["value"], section_id=section.section_id)
+
+    def _load_attributes(self, db: sqlite3.Connection) -> None:
+        """Validate the attributes but keep only counts until a caller requests the documents."""
+        counts: Counter[str] = Counter()
+        for r in db.execute(f"{_ATTRIBUTES} ORDER BY doc_id, ordinal"):
+            counts[r["doc_id"]] += 1
+            self._attribute(r, counts[r["doc_id"]])
         supersedes: dict[str, list[str]] = {}
         for doc in self._documents.values():
             if doc.superseded_by is not None:
@@ -1143,11 +1150,35 @@ class TopicSnapshot:
             superseded = supersedes.get(doc_id, [])
             self._documents[doc_id] = doc.model_copy(
                 update={
-                    "attributes": attributes.get(doc_id, []),
+                    "omitted_attributes": counts[doc_id],
                     "superseded_doc_ids": superseded[:MAX_FAMILY_DOC_IDS],
                     "omitted_superseded_doc_ids": max(0, len(superseded) - MAX_FAMILY_DOC_IDS),
                 }
             )
+
+    def _with_attributes(self, documents: list[DocumentInfo]) -> list[DocumentInfo]:
+        """Complete one page or Python document selection in one indexed read, in input order."""
+        attributes: dict[str, list[DocumentAttribute]] = {
+            d.doc_id: [] for d in documents if d.omitted_attributes
+        }
+        if not attributes:
+            return documents
+        for row in self._rows(
+            f"{_ATTRIBUTES} WHERE doc_id IN (SELECT value FROM json_each(?))"
+            " ORDER BY doc_id, ordinal",
+            (json.dumps(list(attributes)),),
+        ):
+            held = attributes[row["doc_id"]]
+            held.append(self._attribute(row, len(held) + 1))
+        complete = []
+        for doc in documents:
+            held = attributes.get(doc.doc_id, [])
+            if len(held) != doc.omitted_attributes:
+                raise SnapshotIntegrityError(
+                    f"{self.path}: attribute count changed for {doc.doc_id}"
+                )
+            complete.append(doc.model_copy(update={"attributes": held, "omitted_attributes": 0}))
+        return complete
 
     def _load_tables(self, db: sqlite3.Connection) -> None:
         """The Markdown tables of every section with their rows and row index, checked against
@@ -1300,6 +1331,9 @@ class TopicSnapshot:
             types[folded] = t.name
         self._types_by_fold = types
         names = set(types.values())
+        self._type_counts: Counter[str] = Counter()
+        self._feedback_counts: Counter[str] = Counter()
+        self._facet_coverage: Counter[str] = Counter()
         for doc in self._documents.values():
             if doc.is_curator_note:
                 if doc.is_feedback or doc.feedback_for_types:
@@ -1314,6 +1348,10 @@ class TopicSnapshot:
                     f" (deliverable_type={doc.deliverable_type!r}, is_feedback={doc.is_feedback},"
                     f" feedback_for_types={doc.feedback_for_types})"
                 )
+            self._type_counts[doc.deliverable_type] += 1
+            self._feedback_counts.update(set(doc.feedback_for_types))
+            self._facet_coverage.update(doc.facets.keys())
+        self._citable_count = sum(self._type_counts.values())
         for lesson in self.feedback_lessons:
             source = self._documents[lesson.source_doc_id]
             if (
@@ -1421,14 +1459,21 @@ class TopicSnapshot:
     def __exit__(self, *exc_info: object) -> None:
         self.close()
 
-    def _rows(self, sql: str, params: tuple[object, ...] = ()) -> list[sqlite3.Row]:
+    @contextmanager
+    def _cursor(self, sql: str, params: tuple[object, ...]) -> Iterator[sqlite3.Cursor]:
+        """Keep the connection lock and SQLite error translation through the last row."""
         with self._lock:
             try:
-                return self._db.execute(sql, params).fetchall()
+                with closing(self._db.execute(sql, params)) as cursor:
+                    yield cursor
             except sqlite3.Error as exc:
                 raise SnapshotIntegrityError(
                     f"{self.path}: cannot read the snapshot: {exc}"
                 ) from exc
+
+    def _rows(self, sql: str, params: tuple[object, ...] = ()) -> list[sqlite3.Row]:
+        with self._cursor(sql, params) as cursor:
+            return cursor.fetchall()
 
     @property
     def recurring_unit_count(self) -> int:
@@ -1475,25 +1520,13 @@ class TopicSnapshot:
 
     # Catalogue reads.
 
-    def _citable_count(self) -> int:
-        return sum(not d.is_curator_note for d in self._documents.values())
-
-    def _facet_coverage(self, facet: str) -> int:
-        """How many citable documents hold at least one value of `facet`."""
-        return sum(
-            facet in self._doc_facets.get(d.doc_id, {})
-            for d in self._documents.values()
-            if not d.is_curator_note
-        )
-
     def type_summaries(self) -> list[DeliverableTypeSummary]:
-        citable = [d for d in self._documents.values() if not d.is_curator_note]
         return [
             DeliverableTypeSummary(
                 deliverable_type=t.name,
                 description=t.description,
-                document_count=sum(d.deliverable_type == t.name for d in citable),
-                feedback_count=sum(t.name in d.feedback_for_types for d in citable),
+                document_count=self._type_counts[t.name],
+                feedback_count=self._feedback_counts[t.name],
             )
             for t in self.deliverable_types
         ]
@@ -1504,8 +1537,6 @@ class TopicSnapshot:
         fit, each list counting what it leaves out. The title is cut to `TITLE_CHARS`, and the
         summary fits a `list_topics` page of its own with `TOPIC_PAGE_MARGIN_BYTES` to spare."""
         types = [t.name for t in self.deliverable_types]
-        citable = self._citable_count()
-        coverage = {f.name: self._facet_coverage(f.name) for f in self.facets}
 
         def make(names: int) -> TopicSummary:
             return TopicSummary(
@@ -1515,14 +1546,14 @@ class TopicSnapshot:
                 corpus_fingerprint=self.corpus_fingerprint,
                 arkive_version=self.arkive_version,
                 document_count=len(self._documents),
-                citable_document_count=citable,
+                citable_document_count=self._citable_count,
                 facets=[
                     FacetSummary(
                         name=f.name,
                         binding=f.binding,
                         values=[v.value for v in f.values[:names]],
                         omitted_values=max(0, len(f.values) - names),
-                        document_count=coverage[f.name],
+                        document_count=self._facet_coverage[f.name],
                     )
                     for f in self.facets
                 ],
@@ -1565,7 +1596,7 @@ class TopicSnapshot:
                 description=_clipped(f.description, GUIDE_DESCRIPTION_CHARS),
                 binding=f.binding,
                 values=f.values,
-                document_count=self._facet_coverage(f.name),
+                document_count=self._facet_coverage[f.name],
             )
             for f in self.facets
         ]
@@ -1577,7 +1608,7 @@ class TopicSnapshot:
                 topic=self.topic,
                 title=self.title,
                 guide_markdown=self.guide_markdown,
-                citable_document_count=self._citable_count(),
+                citable_document_count=self._citable_count,
                 curator_notes=shown,
                 omitted_curator_notes=len(notes) - len(shown),
                 facets=[f.model_copy(update={"values": f.values[:values]}) for f in facets],
@@ -1691,7 +1722,7 @@ class TopicSnapshot:
         scope, _ = self._resolve_scope(
             filters=filters, deliverable_type=deliverable_type, versions=versions
         )
-        return [d for d in self._documents.values() if d.doc_id in scope]
+        return self._with_attributes([d for d in self._documents.values() if d.doc_id in scope])
 
     def list_documents_page(
         self,
@@ -1716,14 +1747,14 @@ class TopicSnapshot:
         documents = [d for d in self._documents.values() if d.doc_id in scope]
         items = [
             DocumentListItem.model_validate(
-                d.model_dump(exclude={"sha256"})
+                d.model_dump(exclude={"sha256", "attributes"})
                 | {
                     "title": _clipped(d.title, TITLE_CHARS),
                     "summary": _clipped(d.summary, LIST_SUMMARY_CHARS),
                 }
                 | _attribute_view(d.attributes, LIST_ATTRIBUTES, LIST_ATTRIBUTES_MAX_BYTES)
             )
-            for d in documents[offset : offset + limit]
+            for d in self._with_attributes(documents[offset : offset + limit])
         ]
 
         def make(page: Sequence[DocumentListItem]) -> DocumentPage:
@@ -1745,12 +1776,15 @@ class TopicSnapshot:
             )
         return make(items[:count])
 
-    def document(self, doc_id: str) -> DocumentInfo:
+    def _document_metadata(self, doc_id: str) -> DocumentInfo:
         if doc_id not in self._documents:
             raise NotFoundError(
                 f"unknown document {echoed(doc_id)}; call list_documents for valid IDs"
             )
         return self._documents[doc_id]
+
+    def document(self, doc_id: str) -> DocumentInfo:
+        return self._with_attributes([self._document_metadata(doc_id)])[0]
 
     def outline(self, doc_id: str, *, offset: int = 0) -> DocumentOutline:
         """One page of the document's outline from section `offset`, as many sections as fit
@@ -1766,7 +1800,7 @@ class TopicSnapshot:
             SectionOutlineItem(
                 section_id=s.section_id,
                 ordinal=s.ordinal,
-                heading_path=heading_context(s.heading_path),
+                heading_path=s.display_heading,
                 level=s.level,
                 page_start=s.page_start,
                 page_end=s.page_end,
@@ -1805,7 +1839,7 @@ class TopicSnapshot:
         """Every section of the document in reading order with its whole heading path,
         unpaginated, for Python callers such as `inspect` and the evaluation harness;
         `outline` is the MCP view."""
-        self.document(doc_id)
+        self._document_metadata(doc_id)
         return [
             SectionOutlineItem(
                 section_id=s.section_id,
@@ -1832,6 +1866,18 @@ class TopicSnapshot:
 
     # Retrieval.
 
+    def _similarities(
+        self, candidates: list[int], vector: NDArray[np.float32]
+    ) -> NDArray[np.float32]:
+        """One float32 product in candidate order: changing its shape can change tied scores."""
+        rows = [self._chunks[i].matrix_row for i in candidates]
+        start = rows[0] if rows else 0
+        if all(row == expected for expected, row in enumerate(rows, start)):
+            return self._matrix[start : start + len(rows)] @ vector
+        # Bound temporary memory to one gather per snapshot. The result owns no matrix rows.
+        with self._gather_lock:
+            return self._matrix[rows] @ vector
+
     def _rank(
         self,
         fts_query: str | None,
@@ -1844,11 +1890,15 @@ class TopicSnapshot:
         dense: dict[int, int] = {}
         cosine: dict[int, float] = {}
         if query_vector is not None:
-            candidates = [i for i, hit in enumerate(self._hits) if hit["doc_id"] in allowed]
-            similarity = self._matrix[candidates] @ query_vector.astype(np.float32)
-            cosine = dict(zip(candidates, similarity.tolist(), strict=True))
+            candidates = [i for i, chunk in enumerate(self._chunks) if chunk.doc_id in allowed]
+            similarity = self._similarities(candidates, query_vector.astype(np.float32))
             order = np.argsort(-similarity, kind="stable")[:CHANNEL_DEPTH]
             dense = {candidates[i]: rank for rank, i in enumerate(order.tolist(), start=1)}
+            # Only chunks in the fusion need a cosine tie-break, including lexical-only hits.
+            cosine = {
+                i: float(similarity[bisect_left(candidates, i)])
+                for i in lexical.keys() | dense.keys()
+            }
         fused = {
             index: sum(1.0 / (RRF_K + ranks[index]) for ranks in (lexical, dense) if index in ranks)
             for index in lexical.keys() | dense.keys()
@@ -1856,26 +1906,42 @@ class TopicSnapshot:
         ranked = sorted(fused, key=lambda i: (-fused[i], -cosine.get(i, 0.0), i))
         return _Ranking(lexical, dense, fused, ranked)
 
-    def _hit(self, ranking: _Ranking, index: int, more: int) -> SearchHit:
-        doc_id = self._hits[index]["doc_id"]
-        return SearchHit(
-            **(self._hits[index] | self._provenance(doc_id)),
-            facets=self.facets_of(doc_id),
-            rrf_score=ranking.fused[index],
-            lexical_rank=ranking.lexical.get(index),
-            dense_rank=ranking.dense.get(index),
-            more_from_document=more,
+    def _hit_rows(self, indices: Iterable[int]) -> dict[int, sqlite3.Row]:
+        ids = {self._chunks[i].chunk_id: i for i in indices}
+        if not ids:
+            return {}
+        rows = self._rows(
+            f"SELECT {_HIT_COLUMNS} FROM chunks WHERE chunk_id IN (SELECT value FROM json_each(?))",
+            (json.dumps(list(ids)),),
         )
+        if len(rows) != len(ids):
+            raise SnapshotIntegrityError(f"{self.path}: missing chunk in search results")
+        return {ids[row["chunk_id"]]: row for row in rows}
 
-    def _hits_of(self, ranking: _Ranking, order: list[int], top_k: int) -> list[SearchHit]:
-        shown = order[:top_k]
-        held = Counter(self._hits[i]["doc_id"] for i in order)
-        returned = Counter(self._hits[i]["doc_id"] for i in shown)
-        return [
-            self._hit(ranking, i, held[d] - returned[d])
-            for i in shown
-            for d in [self._hits[i]["doc_id"]]
-        ]
+    def _hits_of(
+        self, ranking: _Ranking, order: list[int], shown: list[int], rows: dict[int, sqlite3.Row]
+    ) -> list[SearchHit]:
+        remaining = Counter(self._chunks[i].doc_id for i in order)
+        remaining.subtract(self._chunks[i].doc_id for i in shown)
+        hits = []
+        for i in shown:
+            chunk = self._chunks[i]
+            doc_id = chunk.doc_id
+            hits.append(
+                SearchHit(
+                    **dict(rows[i]),
+                    **self._provenance(doc_id),
+                    section_id=chunk.section_id,
+                    doc_title=_clipped(self._documents[doc_id].title, TITLE_CHARS),
+                    heading_path=self._sections[chunk.section_id].display_heading,
+                    facets=self.facets_of(doc_id),
+                    rrf_score=ranking.fused[i],
+                    lexical_rank=ranking.lexical.get(i),
+                    dense_rank=ranking.dense.get(i),
+                    more_from_document=remaining[doc_id],
+                )
+            )
+        return hits
 
     def _query_vector(self, query: str, embed_query: QueryEmbedder) -> NDArray[np.float32]:
         vector = embed_query(query)
@@ -1918,7 +1984,7 @@ class TopicSnapshot:
         held_back: list[int] = []
         per_family: Counter[str] = Counter()
         for i in order:
-            family = self._documents[self._hits[i]["doc_id"]].family_id
+            family = self._documents[self._chunks[i].doc_id].family_id
             if len(taken) >= top_k:
                 break
             if per_family[family] < SEARCH_FAMILY_CAP:
@@ -1929,12 +1995,10 @@ class TopicSnapshot:
         taken += held_back[: top_k - len(taken)]
         rank = {i: n for n, i in enumerate(order)}
         shown = sorted(taken, key=rank.__getitem__)
+        rows = self._hit_rows(shown)
 
         def make(count: int) -> SearchResult:
-            kept = set(shown[:count])
-            hits = self._hits_of(
-                ranking, [*shown[:count], *(i for i in order if i not in kept)], count
-            )
+            hits = self._hits_of(ranking, order, shown[:count], rows)
             return SearchResult(hits=hits, excluded_superseded_count=excluded)
 
         count = _most_that_fit(len(shown), make, f"{self.path}: a search result")
@@ -1978,29 +2042,36 @@ class TopicSnapshot:
         """
         scope, _ = self._validate_search(query, top_k, filters=filters, versions="all")
         ranking = self._rank(build_fts5_query(query), self._query_vector(query, embed_query), scope)
+        orders: dict[RankingChannel, list[int]] = {
+            "bm25_only": sorted(ranking.lexical, key=ranking.lexical.__getitem__),
+            "dense_only": sorted(ranking.dense, key=ranking.dense.__getitem__),
+            "hybrid_rrf": ranking.order,
+        }
+        rows = self._hit_rows(i for order in orders.values() for i in order[:top_k])
         return {
-            "bm25_only": self._hits_of(
-                ranking, sorted(ranking.lexical, key=ranking.lexical.__getitem__), top_k
-            ),
-            "dense_only": self._hits_of(
-                ranking, sorted(ranking.dense, key=ranking.dense.__getitem__), top_k
-            ),
-            "hybrid_rrf": self._hits_of(ranking, ranking.order, top_k),
+            name: self._hits_of(ranking, order, order[:top_k], rows)
+            for name, order in orders.items()
         }
 
     def _lexical_ranks(self, fts_query: str | None, allowed: frozenset[str]) -> dict[int, int]:
-        """Rank of each matching chunk, keyed by its row index in `self._hits`."""
+        """Rank of each matching chunk, keyed by its path-order index in `self._chunks`."""
         if fts_query is None:
             return {}
-        rows = self._rows(
-            "SELECT c.chunk_id, bm25(chunks_fts, 0.0, 10.0, 2.0) AS score"
-            " FROM chunks_fts JOIN chunks c ON c.chunk_id = chunks_fts.chunk_id"
-            " JOIN documents d ON d.doc_id = c.doc_id"
-            " WHERE chunks_fts MATCH ? AND c.doc_id IN (SELECT value FROM json_each(?))"
-            " ORDER BY score, d.ordinal, c.ordinal LIMIT ?",
-            (fts_query, json.dumps(sorted(allowed)), CHANNEL_DEPTH),
-        )
-        return {self._hit_index[row["chunk_id"]]: rank for rank, row in enumerate(rows, start=1)}
+        # Joining each match to chunks would read pages containing the embedding BLOBs.
+        # Only matches with a source chunk participate, and scope precedes the depth limit.
+        with self._cursor(
+            "SELECT chunk_id, bm25(chunks_fts, 0.0, 10.0, 2.0) FROM chunks_fts"
+            " WHERE chunks_fts MATCH ?",
+            (fts_query,),
+        ) as rows:
+            matches = (
+                (score, i)
+                for chunk_id, score in rows
+                if (i := self._chunk_index.get(chunk_id)) is not None
+                and self._chunks[i].doc_id in allowed
+            )
+            best = heapq.nsmallest(CHANNEL_DEPTH, matches)
+        return {i: rank for rank, (_, i) in enumerate(best, start=1)}
 
     def grep(
         self,
@@ -2022,22 +2093,31 @@ class TopicSnapshot:
             filters=filters, deliverable_type=deliverable_type, versions=versions
         )
         needle = fold_text(pattern)
-        matches = (
-            GrepMatch(
-                **(section.fields | self._provenance(section.doc_id)),
-                facets=self.facets_of(section.doc_id),
-                line_number=number,
-                snippet=_snippet(line, needle, section.table_headers.get(number - 1)),
-            )
-            for section in self._grep_sections
-            if section.doc_id in scope
-            for number, (line, folded) in enumerate(
-                zip(section.lines, section.normalized, strict=True), start=1
-            )
-            if needle in folded
-        )
+        encoded = needle.encode(errors="surrogatepass")
+
+        def matches() -> Iterator[GrepMatch]:
+            for section in self._sections.values():
+                if section.doc_id not in scope or encoded not in section.folded:
+                    continue
+                lines = section.markdown.split("\n")
+                headers = table_header_lines(lines)
+                for number, line in enumerate(lines, start=1):
+                    if needle not in fold_text(line):
+                        continue
+                    yield GrepMatch(
+                        **self._provenance(section.doc_id),
+                        section_id=section.section_id,
+                        doc_title=_clipped(self._documents[section.doc_id].title, TITLE_CHARS),
+                        heading_path=section.display_heading,
+                        page_start=section.page_start,
+                        page_end=section.page_end,
+                        facets=self.facets_of(section.doc_id),
+                        line_number=number,
+                        snippet=_snippet(line, needle, headers.get(number - 1)),
+                    )
+
         # One match past the limit says whether the result is cut.
-        found = list(islice(matches, max_matches + 1))
+        found = list(islice(matches(), max_matches + 1))
         shown = found[:max_matches]
 
         def make(n: int) -> GrepResult:
@@ -2187,7 +2267,7 @@ class TopicSnapshot:
             table_id=table.table_id,
             section_id=table.section_id,
             doc_title=_clipped(self._documents[table.doc_id].title, TITLE_CHARS),
-            heading_path=heading_context(section.heading_path),
+            heading_path=section.display_heading,
             page_start=section.page_start,
             page_end=section.page_end,
             facets=self.facets_of(table.doc_id),
@@ -2219,7 +2299,7 @@ class TopicSnapshot:
                 section_id=section.section_id,
                 doc_id=section.doc_id,
                 doc_title=_clipped(self._documents[section.doc_id].title, TITLE_CHARS),
-                heading_path=heading_context(section.heading_path),
+                heading_path=section.display_heading,
                 page_start=section.page_start,
                 page_end=section.page_end,
                 facets=self.facets_of(section.doc_id),
@@ -2246,7 +2326,7 @@ class TopicSnapshot:
         return make(end)
 
     def view_page(self, doc_id: str, page_number: int) -> PageVisualView:
-        doc = self.document(doc_id)
+        doc = self._document_metadata(doc_id)
         rows = self._rows(
             "SELECT native_text, visual_summary, webp_bytes FROM pages"
             " WHERE doc_id = ? AND page_number = ?",
@@ -2308,18 +2388,30 @@ class TopicSnapshot:
         for w in [w for w in present if len(w) >= 4 and not w.isdigit()][: 3 * MAX_RARE_TERMS]:
             if len(rare) >= MAX_RARE_TERMS:
                 break
-            holders = [
-                r
-                for r in self._rows(
-                    "SELECT DISTINCT c.doc_id, c.section_id FROM chunks_fts"
-                    " JOIN chunks c ON c.chunk_id = chunks_fts.chunk_id WHERE chunks_fts MATCH ?",
-                    (f'"{w}"',),
-                )
-                if r["doc_id"] in family_of
-            ]
-            if 1 <= len({family_of[r["doc_id"]] for r in holders}) <= RARE_TERM_DOCUMENTS:
-                rare[w] = {r["section_id"] for r in holders}
+            if sections := self._rare_sections(w, family_of):
+                rare[w] = sections
         return query, rare
+
+    def _rare_sections(self, word: str, family_of: Mapping[str, str]) -> set[str]:
+        """The matching sections of eligible families, or none once the word is too common."""
+        families: set[str] = set()
+        sections: set[str] = set()
+        with self._cursor(
+            "SELECT chunk_id FROM chunks_fts WHERE chunks_fts MATCH ?", (f'"{word}"',)
+        ) as rows:
+            for (chunk_id,) in rows:
+                index = self._chunk_index.get(chunk_id)
+                if index is None:
+                    continue
+                chunk = self._chunks[index]
+                family = family_of.get(chunk.doc_id)
+                if family is None:
+                    continue
+                families.add(family)
+                if len(families) > RARE_TERM_DOCUMENTS:
+                    return set()
+                sections.add(chunk.section_id)
+        return sections
 
     def _resolve_type(self, deliverable_type: str | None) -> str | None:
         if deliverable_type is None or not deliverable_type.strip():
@@ -2378,9 +2470,9 @@ class TopicSnapshot:
         chunk_ranks: dict[str, list[int]] = {}
         section_rank: dict[str, int] = {}
         for position, index in enumerate(ranking.order, start=1):
-            hit = self._hits[index]
-            chunk_ranks.setdefault(hit["doc_id"], []).append(position)
-            section_rank.setdefault(hit["section_id"], position)
+            chunk = self._chunks[index]
+            chunk_ranks.setdefault(chunk.doc_id, []).append(position)
+            section_rank.setdefault(chunk.section_id, position)
         scores: dict[str, float] = {}
         for doc in docs:
             score = sum(
@@ -2574,7 +2666,7 @@ class TopicSnapshot:
             return ExemplarSection(
                 section_id=s.section_id,
                 ordinal=s.ordinal,
-                heading_path=heading_context(s.heading_path),
+                heading_path=s.display_heading,
                 level=s.level,
                 page_start=s.page_start,
                 page_end=s.page_end,
@@ -2594,8 +2686,9 @@ class TopicSnapshot:
             for doc in chosen:
                 for s in self._doc_sections[doc.doc_id]:
                     if s.section_id not in bodies:
-                        bodies[s.section_id] = without_asides(s.markdown).strip()
-                        visuals[s.section_id] = _visual_count(s.markdown)
+                        markdown = s.markdown
+                        bodies[s.section_id] = without_asides(markdown).strip()
+                        visuals[s.section_id] = _visual_count(markdown)
                     recurrence[s.section_id] = self._recurrence(s.section_id, ids, family_total)
                     entry_bytes[s.section_id] = _json_bytes(entry(s)) + 1
 
@@ -2840,7 +2933,7 @@ class TopicSnapshot:
                 doc_title=_clipped(self._documents[row.doc_id].title, TITLE_CHARS),
                 date=self._documents[row.doc_id].date,
                 section_id=row.section_id,
-                heading_path=heading_context(row.heading_path),
+                heading_path=row.display_heading,
                 markdown=without_asides(row.markdown).strip(),
             )
             cost = _json_bytes(item) + 1

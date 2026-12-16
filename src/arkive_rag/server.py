@@ -140,7 +140,7 @@ def server_instructions(catalog: TopicCatalog) -> str:
         return INSTRUCTIONS
     sole = catalog.snapshots[0]
     facets = ", ".join(f.name for f in sole.facets) or "none"
-    types = ", ".join(t.deliverable_type for t in sole.type_summaries()[:20]) or "none"
+    types = ", ".join(t.name for t in sole.deliverable_types[:20]) or "none"
     return (
         f"{INSTRUCTIONS}Served topic: {sole.topic!r} (facets: {facets};"
         f" deliverable_types: {types}).\n"

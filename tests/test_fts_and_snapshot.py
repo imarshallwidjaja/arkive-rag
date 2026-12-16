@@ -32,6 +32,7 @@ from arkive_rag.models import (
     SearchHit,
     SnapshotIntegrityError,
     UnsafePathError,
+    VersionScope,
     choices,
     document_id,
 )
@@ -377,6 +378,7 @@ def test_grep_folds_dashes_compatibility_forms_and_case(snapshot: TopicSnapshot)
     assert len(snapshot.grep("C12-SUM(C13:C15)").matches) == 1
     assert len(snapshot.grep("bathymetry", max_matches=2).matches) == 2
     assert snapshot.grep("no such text anywhere").matches == []
+    assert snapshot.grep("Rainfall\n\n").matches == []
     with pytest.raises(InvalidFilterError, match="blank"):
         snapshot.grep("  ")
 
@@ -680,6 +682,21 @@ def test_facets_glossary_roles_lessons_units_and_build_records_round_trip(tmp_pa
     ]
 
 
+def test_feedback_counts_each_review_once_per_type(tmp_path: Path) -> None:
+    path = compile_snapshot(tmp_path, MARKETING_CORPUS)
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute(
+            """UPDATE documents SET feedback_for_json = '["campaign brief","campaign brief"]'
+            WHERE doc_id = ?""",
+            (SPRING_REVIEW,),
+        )
+    with TopicSnapshot.open(path) as snap:
+        assert {t.deliverable_type: t.feedback_count for t in snap.type_summaries()} == {
+            "campaign brief": 1,
+            "review notes": 0,
+        }
+
+
 @pytest.mark.parametrize(
     ("sql", "message"),
     [
@@ -895,7 +912,10 @@ def test_reads_cover_current_versions_unless_every_version_is_asked_for(tmp_path
         all_hits = snap.search("station reading", embed, versions="all")
         grepped, grepped_all = snap.grep("| S1 |"), snap.grep("| S1 |", versions="all")
         outline = snap.outline(sheet)
-        assert [d.doc_id for d in snap.list_documents()] == [draft, final, other, sheet]
+        documents = snap.list_documents()
+        assert [d.doc_id for d in documents] == [draft, final, other, sheet]
+        assert documents[-1] == snap.document(sheet)
+        assert len(documents[-1].attributes) == 16 and documents[-1].omitted_attributes == 0
         for bad in ("some", "CURRENT"):
             with pytest.raises(InvalidFilterError, match="versions must be"):
                 snap.grep("S1", versions=bad)  # type: ignore[arg-type]
@@ -1176,6 +1196,44 @@ def test_search_collapses_superseded_drafts_caps_families_and_backfills(tmp_path
     assert draft in {h.doc_id for h in ranked["hybrid_rrf"]}
 
 
+def test_dense_scores_follow_path_order_for_each_scope_and_ties(tmp_path: Path) -> None:
+    path = compile_snapshot(tmp_path, TABLED, topic="tabled")
+    draft, final, other, sheet = (document_id(p) for p in TABLED)
+    docs = [draft] * 512 + [final] * 513 + [other] * 513 + [sheet] * 513
+    matrix = np.random.default_rng(17).standard_normal((len(docs), 1536), dtype=np.float32)
+    matrix[0] = matrix[512] = matrix[1024] = matrix[-7]
+    vector = matrix[0].copy()
+    # Reverse the physical order and give the version family more than 1,024 chunks.
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("UPDATE corpus_meta SET value = '1536' WHERE key = 'embedding_dimensions'")
+        db.execute("DELETE FROM chunks_fts")
+        db.execute("DELETE FROM chunks")
+        db.executemany(
+            "INSERT INTO chunks VALUES (?, ?, ?, ?, 'prose', 1, 1, '', ?, ?)",
+            (
+                (f"chunk_{i}", docs[i], f"{docs[i]}_sec_001", i + 1, str(i), matrix[i].tobytes())
+                for i in reversed(range(len(docs)))
+            ),
+        )
+
+    cases: list[tuple[VersionScope, dict[str, str], range]] = [
+        ("current", {}, range(512, len(docs))),
+        ("all", {}, range(len(docs))),
+        ("all", {"project": "p1"}, range(1025)),
+        ("current", {"project": "p1"}, range(512, 1025)),
+    ]
+    with TopicSnapshot.open(path) as snap:
+        for versions, filters, indices in cases:
+            candidates = list(indices)
+            expected = matrix[candidates] @ vector
+            assert snap._similarities(candidates, vector).tobytes() == expected.tobytes()
+            order = np.argsort(-expected, kind="stable")
+            hits = snap.search("!!!", lambda _: vector, filters=filters, versions=versions, top_k=3)
+            assert [(hit.content, hit.dense_rank) for hit in hits.hits] == [
+                (str(candidates[i]), rank) for rank, i in enumerate(order[:3], start=1)
+            ]
+
+
 def test_a_long_superseded_draft_cannot_crowd_its_latest_version_out_of_search(
     tmp_path: Path,
 ) -> None:
@@ -1191,13 +1249,45 @@ def test_a_long_superseded_draft_cannot_crowd_its_latest_version_out_of_search(
     }
     path = compile_snapshot(tmp_path, files, topic="drafts")
     draft, final = (document_id(p) for p in files)
+    # FTS rowids need not align with chunks or follow path order. The orphan has no source.
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute(
+            "INSERT INTO chunks_fts(rowid, chunk_id, content_norm, breadcrumb_norm)"
+            " SELECT -rowid, chunk_id, content_norm, breadcrumb_norm FROM chunks_fts"
+        )
+        db.execute("DELETE FROM chunks_fts WHERE rowid > 0")
+        db.execute("INSERT INTO chunks_fts VALUES ('orphan', 'gauge', '')")
 
     with TopicSnapshot.open(path) as snap:
         assert snap.document(draft).superseded_by == final
-        hits = snap.search("gauge reading tidal line", FakeGateway().embed_query, top_k=5).hits
+        embed = FakeGateway().embed_query
+        hits = snap.search("gauge reading tidal line", embed, top_k=5).hits
+        raw = snap.rank_channels("gauge", embed, top_k=3)["bm25_only"]
+        _, rare = snap._draft_terms("gauge", snap.list_documents(versions="current"))
 
     # The draft's 320 chunks would fill both ranking channels; only the latest is ranked.
     assert hits and {h.doc_id for h in hits} == {final}
+    assert {h.lexical_rank for h in hits} >= {1, 2, 3, 4}
+    assert rare["gauge"] == {f"{final}_sec_{i:03d}" for i in range(2, 6)}
+    # The unfiltered lexical channel takes the first 300 ties, in path order.
+    assert [h.content for h in raw] == [f"Gauge reading tidal line {i}." for i in range(3)]
+    assert all(h.more_from_document == 297 for h in raw)
+
+
+def test_lexical_and_rare_word_scans_do_not_read_payload_tables(snapshot: TopicSnapshot) -> None:
+    documents = snapshot.list_documents()
+    reads: set[str | None] = set()
+
+    def record(action: int, table: str | None, *_: str | None) -> int:
+        if action == sqlite3.SQLITE_READ:
+            reads.add(table)
+        return sqlite3.SQLITE_OK
+
+    snapshot._db.set_authorizer(record)
+    assert snapshot._lexical_ranks("rainfall", frozenset(d.doc_id for d in documents))
+    assert "rainfall" in snapshot._draft_terms("rainfall", documents)[1]
+    assert "chunks_fts" in reads
+    assert not reads.intersection({"chunks", "documents"})
 
 
 def test_search_results_stay_within_the_response_bound(tmp_path: Path) -> None:
@@ -1215,7 +1305,7 @@ def test_search_results_stay_within_the_response_bound(tmp_path: Path) -> None:
             embed("tidal gauge reading"),
             snap._resolve_scope()[0],
         )
-        ranked = Counter(snap._hits[i]["doc_id"] for i in ranking.order)
+        ranked = Counter(snap._chunks[i].doc_id for i in ranking.order)
 
     hits = result.hits
     assert 1 <= len(hits) < MAX_TOP_K and fits_response(result)
@@ -1253,6 +1343,23 @@ def test_search_results_stay_within_the_response_bound(tmp_path: Path) -> None:
             "has folded key 'someone else', which is not the alias's non-blank folded form",
         ),
         ("DROP TABLE chunks_fts", "lacks the tables chunks_fts"),
+        ("UPDATE chunks SET embedding = zeroblob(4)", "does not have 64 dimensions"),
+        (
+            "UPDATE corpus_meta SET value = '100000000000000000000' "
+            "WHERE key = 'embedding_dimensions'",
+            "does not have 100000000000000000000 dimensions",
+        ),
+        ("UPDATE chunks SET content = CAST(X'80' AS TEXT)", "not a valid snapshot"),
+        ("UPDATE chunks SET chunk_id = CAST(chunk_id AS BLOB)", "chunk id is not text"),
+        (
+            "UPDATE chunks SET chunk_id = NULL WHERE rowid = (SELECT min(rowid) FROM chunks)",
+            "chunk id is not text",
+        ),
+        (
+            "UPDATE sections SET heading_path = zeroblob(501)"
+            " WHERE section_id NOT IN (SELECT section_id FROM document_tables)",
+            "not a valid snapshot",
+        ),
         ("UPDATE documents SET page_count = 'many' WHERE ordinal = 1", "not a valid snapshot"),
         (
             "UPDATE documents SET doc_date = '2025-02-30', doc_date_iso = '2025-02-30',"
@@ -1360,6 +1467,16 @@ def test_sqlite_errors_after_opening_are_integrity_errors(tmp_path: Path) -> Non
         with pytest.raises(SnapshotIntegrityError, match="cannot read the snapshot"):
             query(snap, "rainfall")
 
+        # A dense-only query still needs the source text of each displayed hit.
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("DELETE FROM chunks")
+        with pytest.raises(SnapshotIntegrityError, match="missing chunk"):
+            query(snap, "!!!")
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("DELETE FROM document_attributes")
+        with pytest.raises(SnapshotIntegrityError, match="attribute count changed"):
+            snap.list_documents_page()
+
 
 # Drafting packets.
 
@@ -1410,7 +1527,7 @@ def test_draft_ranking_prefers_the_closer_document_over_the_longer_one(tmp_path:
         online = snap.prepare_draft(GDV_INPUTS, embed, deliverable_type="Technical Memorandum")
         lexical = snap._draft_terms(GDV_INPUTS, snap.list_documents())[0] or ""
         matched = snap._lexical_ranks(lexical, frozenset(d.doc_id for d in snap.list_documents()))
-        chunks = {d: sum(snap._hits[i]["doc_id"] == d for i in matched) for d in (gdv, waterbodies)}
+        chunks = {d: sum(snap._chunks[i].doc_id == d for i in matched) for d in (gdv, waterbodies)}
 
     # The long memo has many more matching chunks, but relevance sums each document's best
     # three, so the closer short memo ranks first, with and without an embedder.
@@ -1747,11 +1864,13 @@ def test_a_filter_that_leaves_only_a_copy_drafts_from_the_copy(tmp_path: Path) -
         assert snap.document(copy).superseded_by == first
         both = snap.prepare_draft("Canal locks survey report.", None)
         filtered = snap.prepare_draft("Canal locks survey report.", None, filters={"project": "p2"})
+        hits = snap.search("canal locks", FakeGateway().embed_query, filters={"project": "p2"})
 
     # With both in the pool the copy gives way to its first; filtered to the copy, it is the
     # exemplar.
     assert copy not in {e.doc_id for e in both.exemplars}
     assert [e.doc_id for e in filtered.exemplars] == [copy]
+    assert hits.hits[0].doc_id == copy and hits.hits[0].lexical_rank == 1
 
 
 def test_house_lessons_apply_whatever_the_filters_and_follow_the_first_exemplars_type(
