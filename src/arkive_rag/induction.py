@@ -214,6 +214,19 @@ _SUPERSCRIPT_DIGITS = "\u2070\u00b9\u00b2\u00b3\u2074-\u2079"
 _FOOTNOTE_REFERENCE = re.compile(rf"(?<![{_SUPERSCRIPT_DIGITS}])[{_SUPERSCRIPT_DIGITS}]+(?!\w)")
 _FOOTNOTE = re.compile(rf"(?m)^[ \t]*([{_SUPERSCRIPT_DIGITS}]+)[ \t]+\S")
 _WORD_CHARACTER = re.compile(r"\w")
+# A line of compiled section Markdown that is a list item labelled in bold by an inline link
+# and a parenthetical qualifier: `- **[Salt marsh](https://...) (habitat)** - ...` reads
+# `Salt marsh (habitat)`, a name the hidden destination splits.
+_LINKED_NAME = re.compile(
+    r"^- \*\*\[(?P<label>[^\[\]()\\*_\n]+)\]\(https?://[^\s()\"'\\]+\)"
+    r"(?P<qualifier> \([^()\[\]\\*_\n]+\))\*\*(?P<rest>(?: [^\n]*)?)$",
+    re.MULTILINE,
+)
+# An inline link destination that is one http(s) URL closed on its line, with no title.
+_SIMPLE_LINK = re.compile(r"\]\(https?://[^\s()\"'\\]+\)")
+# Markup that may hide a line in a title, a comment or code: HTML or an angle bracket, a
+# backtick, a tilde fence, or a reference definition.
+_HIDING_MARKUP = re.compile(r"[<`]|\]:|^[ \t]*~~~", re.MULTILINE)
 # Japanese scripts after NFKC folding (`_japanese_form_match`): Han with the iteration mark
 # `々`, katakana with the prolonged sound mark but without the middle dot `・`, and hiragana.
 _KATAKANA_RANGES = r"\u30a1-\u30fa\u30fc-\u30ff\u31f0-\u31ff"
@@ -378,6 +391,8 @@ class CorpusView:
     # For each section with a footnote reference pinned to a rendered page, the folded text
     # before each such reference (see `footnoted_prefixes`).
     footnoted: Mapping[str, tuple[str, ...]] = field(init=False)
+    # The linked names of each section that has any (`linked_names`).
+    linked: Mapping[str, tuple[LinkedName, ...]] = field(init=False)
 
     def __post_init__(self) -> None:
         citable = tuple(d for d in self.documents if d.is_citable)
@@ -388,6 +403,8 @@ class CorpusView:
         folded = {sid: fold_for_quote(self.markdown(sid)) for sid in sections}
         object.__setattr__(self, "folded_sections", folded)
         object.__setattr__(self, "footnoted", footnoted_prefixes(sections))
+        linked = {sid: linked_names(self.markdown(sid)) for sid in sections}
+        object.__setattr__(self, "linked", {sid: names for sid, names in linked.items() if names})
 
     def section_order(self, section_id: str) -> tuple[int, int]:
         """A citable section's position: its document's path order, then its ordinal."""
@@ -411,7 +428,8 @@ class CorpusView:
         """The first whole-word occurrence of the folded `form` in a citable section, or the
         form ending right before a footnote reference (`clay` + superscript 5 holds `clay`);
         failing both, a Japanese form with grammatical edges (`_japanese_form_match`), in the
-        section or ending right before a footnote reference."""
+        section or ending right before a footnote reference; failing all, a form within a
+        linked name that starts a line (`LinkedName.match`)."""
         found = _find_form(self.folded_sections[section_id], form)
         if found is None and section_id in self.footnoted:
             ending = re.compile(rf"(?<!\w){re.escape(form)}$")
@@ -422,6 +440,8 @@ class CorpusView:
             found = found or next(
                 filter(None, (_japanese_form_at_reference(p, form) for p in prefixes)), None
             )
+        if found is None and section_id in self.linked:
+            found = next(filter(None, (n.match(form) for n in self.linked[section_id])), None)
         return found
 
     def evidence(self, section_ids: Sequence[str]) -> tuple[str, ...]:
@@ -2375,6 +2395,42 @@ def _find_form(folded_text: str, form: str) -> re.Match[str] | None:
     if form not in folded_text:
         return None
     return re.search(rf"(?<!\w){re.escape(form)}(?!\w)", folded_text)
+
+
+@dataclass(frozen=True)
+class LinkedName:
+    """A `_LINKED_NAME` line folded as a reader sees it: the label, the qualifier, then the
+    rest of the line. The name is its first `end` characters."""
+
+    text: str
+    end: int
+
+    def match(self, form: str) -> re.Match[str] | None:
+        """The first whole-word occurrence of `form` within the name. Brackets and bold
+        surround the name, so both its edges are word edges; a form reaching past it is no
+        evidence."""
+        if form not in self.text:
+            return None
+        return re.compile(rf"(?<!\w){re.escape(form)}(?!\w)").search(self.text, 0, self.end)
+
+
+def linked_names(markdown: str) -> tuple[LinkedName, ...]:
+    """The `_LINKED_NAME` lines of compiled section Markdown, in order.
+
+    Only the compiled text is read, and compiling may have dropped a source line's
+    indentation, so an indented code line reads like any other. A section with
+    `_HIDING_MARKUP`, or a link destination that `_SIMPLE_LINK` does not match, may hide a
+    line in a title, a comment or code, so it has none."""
+    if "](" not in markdown or _HIDING_MARKUP.search(markdown):
+        return ()
+    if markdown.count("](") != len(_SIMPLE_LINK.findall(markdown)):
+        return ()
+    names: list[LinkedName] = []
+    for line in _LINKED_NAME.finditer(markdown):
+        name = fold_for_quote(line["label"] + line["qualifier"])
+        text = " ".join(filter(None, (name, fold_for_quote(line["rest"]))))
+        names.append(LinkedName(text, len(name)))
+    return tuple(names)
 
 
 def _japanese_form_match(folded_text: str, form: str) -> re.Match[str] | None:

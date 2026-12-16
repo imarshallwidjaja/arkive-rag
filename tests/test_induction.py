@@ -17,7 +17,13 @@ from PIL import Image
 from pydantic import BaseModel
 
 from arkive_rag import induction
-from arkive_rag.compiler import MappedCorpus, compile_corpus, encode_page_image
+from arkive_rag.compiler import (
+    MappedCorpus,
+    assemble_sections,
+    compile_corpus,
+    encode_page_image,
+    parse_markdown_blocks,
+)
 from arkive_rag.induction import (
     EVIDENCE_WINDOW_CHARS,
     FEEDBACK_BATCH_CHARS,
@@ -2784,6 +2790,92 @@ def test_a_japanese_term_is_cited_where_a_particle_closes_it_and_its_prompt_is_u
     assert check_citations(view, "水位計", a, b, d).rejections == ()
     (rejection,) = check_citations(view, "水位計", a, c).rejections
     assert rejection.startswith(f"{c} contains neither '水位計'")
+
+
+LINKED = "[Salt marsh](https://example.org/wiki/Salt_marsh)"
+ITEM = f"- **{LINKED} (habitat)**"
+
+
+@pytest.mark.parametrize(
+    ("text", "form", "occurs"),
+    [
+        # A compiled line that is a list item labelled in bold by a link and a qualifier.
+        (f"## S\n\n{ITEM} - a wetland.\n- **Mudflat** - silt.", "salt marsh (habitat)", True),
+        (ITEM, "salt marsh (habitat)", True),
+        ("- **[Upper Salt Flat](http://example.org/f) (habitat)** - x", "flat (habitat)", True),
+        # Whole words within the name; a form reaching past it is no evidence.
+        (
+            "- **[Desalt marsh](https://example.org/m) (habitat)** - x",
+            "salt marsh (habitat)",
+            False,
+        ),
+        (f"{ITEM} pages", "salt marsh (habitat) pages", False),
+        (f"{ITEM}s", "salt marsh (habitat)", False),
+        ("- **[Salt marsh](https://example.org/habitat) (zone)** - x", "habitat (zone)", False),
+        # Other shapes of the line.
+        (f"{LINKED} (habitat)", "salt marsh (habitat)", False),
+        (f"- {LINKED} (habitat) - x", "salt marsh (habitat)", False),
+        (f"**{LINKED} (habitat)** - x", "salt marsh (habitat)", False),
+        (f"- **{LINKED} (habitat) - x", "salt marsh (habitat)", False),
+        (f"- See **{LINKED} (habitat)**", "salt marsh (habitat)", False),
+        (f"- **{LINKED}\n(habitat)**", "salt marsh (habitat)", False),
+        ("- **![Salt marsh](https://example.org/m.png) (habitat)**", "salt marsh (habitat)", False),
+        ("- **[*Salt marsh*](https://example.org/m) (habitat)**", "salt marsh (habitat)", False),
+        ("- **[Salt marsh](ftp://example.org/m) (habitat)**", "salt marsh (habitat)", False),
+        ("- **[Salt marsh](https://example.org/a_(b)) (habitat)**", "salt marsh (habitat)", False),
+        # A section whose markup may hide a line in a title, a comment or code gives none.
+        (f'[ref](https://example.org/x "title\n{ITEM} - x\n")', "salt marsh (habitat)", False),
+        (f'[ref]: https://example.org/x "title\n{ITEM} - x\n"', "salt marsh (habitat)", False),
+        (f"<!--\n{ITEM} - x\n-->", "salt marsh (habitat)", False),
+        (f"```\n{ITEM}\n```", "salt marsh (habitat)", False),
+        (f"~~~\n{ITEM}\n~~~", "salt marsh (habitat)", False),
+        (f"Run `make`.\n\n{ITEM}", "salt marsh (habitat)", False),
+    ],
+)
+def test_a_linked_name_holds_a_form_spanning_its_label_and_qualifier(
+    text: str, form: str, occurs: bool
+) -> None:
+    # The section Markdown that compiling a Markdown source gives.
+    drafts = assemble_sections([(1, parse_markdown_blocks(text))])
+    view = view_of(("p1/list.md", reading([d.markdown for d in drafts])))
+    found = [view.term_match(sec("p1/list.md", n), form) for n in range(1, len(drafts) + 1)]
+    assert any(found) is occurs
+
+
+def test_a_term_named_by_a_link_and_qualifier_is_cited_without_another_terms_alias() -> None:
+    def observed(term: str, quote: str, n: int) -> TermObservation:
+        return TermObservation(
+            term=term, kind="concept", aliases=(), quote=quote, defines=True, section_ordinal=n
+        )
+
+    sections = [
+        "A salt marsh floods twice a day.",
+        f"- **{LINKED} (habitat)** - a tidal wetland that floods and drains daily.",
+    ]
+    terms = [
+        observed("salt marsh", sections[0], 1),
+        observed("Salt marsh (habitat)", "a tidal wetland that floods and drains daily", 2),
+    ]
+    view = view_of(("p1/habitats.md", reading(sections, terms)))
+    clusters = term_clusters(view)
+    plain, linked = sec("p1/habitats.md", 1), sec("p1/habitats.md", 2)
+
+    def draft(aliases: list[str]) -> GlossaryDraft:
+        return GlossaryDraft(
+            entries=[
+                *glossary_draft("salt marsh", [[plain]]).entries,
+                *glossary_draft("Salt marsh (habitat)", [[linked]], aliases).entries,
+            ]
+        )
+
+    assert induction.check_glossary(draft([]), clusters, view).rejections == ()
+    # The plain term's form stays its own: the qualified entry may not publish it.
+    (rejection, *_) = induction.check_glossary(draft(["Salt marsh"]), clusters, view).rejections
+    assert rejection.startswith("entry 'Salt marsh (habitat)' publishes forms of other")
+    # A repair names the linked section with the name as a reader sees it.
+    ((site, form, excerpt),) = induction.term_sites({"salt marsh (habitat)"}, view)
+    assert (site, form) == (linked, "salt marsh (habitat)")
+    assert excerpt == "salt marsh (habitat) - a tidal wetland that floods and drains daily."
 
 
 def test_a_citation_of_a_quote_using_another_terms_form_names_both_terms_citable_sections() -> None:

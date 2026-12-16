@@ -902,9 +902,25 @@ note verbatim. No step caps how many deliverable types a corpus has.
    edge, because a piece may be cut inside a word. This is no word
    segmentation, and recall is limited: a form between two particles, or next
    to Han, other kana, a Latin letter or a digit, stays unmatched, and so does
-   a form before a real particle followed by hiragana (`をお選び`). The
-   occurrence snippets in the request and the check for another term's form
-   in a quote still use plain whole-word matches. When other citations of
+   a form before a real particle followed by hiragana (`をお選び`). A form
+   that none of these rules matches may still lie within a linked name: a
+   line of the compiled section Markdown that is a `- ` list item labelled
+   in bold by an inline link to an `http` or `https` destination and a
+   parenthetical qualifier. A reader sees one name, so
+   `- **[Salt marsh](https://...) (habitat)** - ...` holds
+   `Salt marsh (habitat)`, though the destination splits it in the text.
+   The form must lie within the label and qualifier, with whole-word edges,
+   so the hidden destination is never evidence. The label and qualifier
+   must be plain text. The check reads only the compiled section, which
+   may have lost a source line's indentation, so it cannot tell an indented
+   code line from a list item. A section that may hide such a line in a
+   title, a comment or code gives no linked names: one holding an angle
+   bracket, a backtick, a tilde fence or a reference definition (`]:`), or
+   any link whose destination is not one URL closed on its line without a
+   title. A repair that names a section with a linked name shows the name
+   and the rest of its line in its excerpt. The occurrence snippets in the
+   request and the check for another term's form in a quote still use plain
+   whole-word matches. When other citations of
    the same sense hold a form the entry publishes, a rejected citation tells
    the writer to remove it without a replacement and names up to three of
    those citations, in the sense's order, to keep; the sense keeps its
