@@ -825,8 +825,9 @@ class CompiledDocument(_Frozen):
 class GlossaryOmissions:
     """What the glossary left out after one rerun: distinct cited IDs per sense whose section
     is not citable or holds none of the entry's forms, senses with no citation left, and terms
-    with no sense left (their citations and senses counted too). `build` prints these; the
-    snapshot does not store them."""
+    with no sense left (their citations and senses counted too), including a term the rerun
+    gives no senses after none of the first answer's citations held it. `build` prints these;
+    the snapshot does not store them."""
 
     citations: int
     senses: int

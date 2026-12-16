@@ -210,7 +210,7 @@ A rebuild makes no paid calls only when the cache already holds a response for e
 - `AGENTS.md` notes too long for a prompt to show in full (`truncated_curator_notes`);
 - version pairs dropped to keep groups small (`dropped_version_edges`).
 
-After the build report, `build` prints a `glossary omissions` line. It counts the glossary citations whose section still did not contain the term after one retry, and the meanings and terms left with no citation. Arkive drops those from the glossary. The counts appear only in this output: the snapshot does not store them, so `inspect` cannot show them later.
+After the build report, `build` prints a `glossary omissions` line. It counts the glossary citations whose section still did not contain the term after one retry, and the meanings and terms left with no citation. The term count includes a term whose first citations all failed and that the retry gave no meanings. Arkive drops those from the glossary. The counts appear only in this output: the snapshot does not store them, so `inspect` cannot show them later.
 
 ## Model routing and service tier
 

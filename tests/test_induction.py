@@ -3038,6 +3038,91 @@ def test_glossary_drafts_without_senses_or_citations_are_rejected_and_rerun(
     assert rerun.feedback is not None and "entry 'LAT' has no senses" in rerun.feedback
 
 
+def marketing_entry(
+    term: str, citations: Sequence[Sequence[str]] | None, aliases: Sequence[str] = ()
+) -> GlossaryEntryDraft:
+    """An entry with one undefined sense per citation list; `None` drafts no senses."""
+    return GlossaryEntryDraft(
+        term=term,
+        kind="concept",
+        aliases=list(aliases),
+        senses=[SenseDraft(definition=None, citations=list(c)) for c in citations or []],
+    )
+
+
+# Churn is named only in the loyalty audience; the spring audience never names it.
+CHURN_HELD, CHURN_ABSENT = sec("loyalty-relaunch/brief.md", 2), sec("spring-launch/brief.md", 2)
+SPRING_MESSAGING = sec("spring-launch/brief.md", 3)
+CTA = marketing_entry("CTA", [[SPRING_MESSAGING]], ["call to action"])
+ICP = marketing_entry("ICP", [[SPRING_MESSAGING]])
+UNGROUNDED_CHURN = GlossaryDraft(entries=[marketing_entry("Churn", [[CHURN_ABSENT]]), CTA, ICP])
+
+
+def test_a_rerun_may_give_no_senses_to_a_term_whose_first_citations_all_failed(
+    tmp_path: Path,
+) -> None:
+    # The rerun reorders the entries and names the term in another case: the entry is
+    # matched to its term by form.
+    rerun = GlossaryDraft(entries=[ICP, marketing_entry("churn", None), CTA])
+    gateway = FakeGateway(glossary_script=[UNGROUNDED_CHURN, rerun])
+
+    corpus = compile_files(tmp_path, MARKETING_CORPUS, gateway)
+
+    feedback = gateway.of_type(WriteGlossary)[1].feedback
+    assert feedback is not None and f"{CHURN_ABSENT} contains neither 'Churn'" in feedback
+    assert [e.term for e in corpus.glossary] == ["CTA", "ICP"]
+    assert corpus.glossary_omissions == GlossaryOmissions(citations=0, senses=0, terms=1)
+
+
+@pytest.mark.parametrize(
+    ("first", "rerun", "error"),
+    [
+        # A grounded term may not abstain beside the ungrounded one.
+        (
+            UNGROUNDED_CHURN,
+            [marketing_entry("Churn", [[CHURN_HELD]]), marketing_entry("CTA", None), ICP],
+            "entry 'CTA' has no senses",
+        ),
+        # The first answer gave no senses, so nothing was ungrounded.
+        (
+            GlossaryDraft(entries=[marketing_entry("Churn", None), CTA, ICP]),
+            [marketing_entry("Churn", None), CTA, ICP],
+            "entry 'Churn' has no senses",
+        ),
+        # A first answer that failed the structural checks unlocks nothing.
+        (
+            GlossaryDraft(entries=[marketing_entry("Churn", [[CHURN_ABSENT]]), CTA]),
+            [marketing_entry("Churn", None), CTA, ICP],
+            "entry 'Churn' has no senses",
+        ),
+        (UNGROUNDED_CHURN, [CTA, ICP], "no entry for the term 'Churn'"),
+        (
+            UNGROUNDED_CHURN,
+            [marketing_entry("Churn", None), marketing_entry("Churn", [[CHURN_HELD]]), CTA, ICP],
+            "term 'Churn' has two entries",
+        ),
+        (
+            UNGROUNDED_CHURN,
+            [marketing_entry("Churn", None, ["ICP"]), CTA, ICP],
+            "entry 'Churn' publishes forms of other given terms",
+        ),
+        (
+            UNGROUNDED_CHURN,
+            [marketing_entry("Churn", [[]]), CTA, ICP],
+            "a sense of 'Churn' has no citations",
+        ),
+    ],
+    ids=["other-term", "empty-first", "malformed-first", "missing", "duplicate", "shared", "blank"],
+)
+def test_no_other_answer_without_senses_or_citations_passes_the_rerun(
+    tmp_path: Path, first: GlossaryDraft, rerun: list[GlossaryEntryDraft], error: str
+) -> None:
+    gateway = FakeGateway(glossary_script=[first, GlossaryDraft(entries=rerun)])
+
+    with pytest.raises(RejectedOutputError, match=re.escape(error)):
+        compile_files(tmp_path, MARKETING_CORPUS, gateway)
+
+
 def test_aliases_are_stripped_one_per_folded_form_in_a_total_order() -> None:
     forms = ["Chart Datum", "chart datum", " ", "LAT", "lat ", "Lowest Tide", "lowest tide"]
     expected = ("Chart Datum", "Lowest Tide")

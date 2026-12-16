@@ -9,7 +9,8 @@ four outcomes reduce output without failing, and the build counts each: an obser
 feedback lesson whose quote is still unlocated after the rerun, a glossary definition the
 support check does not confirm (kept with `definition=None`), and a feedback lesson it does
 not confirm (dropped), all in the build report; and a glossary citation still unmatched
-after the rerun (dropped, with a sense or term left without citations), counted in
+after the rerun (dropped, with a sense or term left without citations; a term none of whose
+first citations held it may instead be given no senses in the rerun), counted in
 `GlossaryOmissions`, which `build` prints and the snapshot does not store.
 
 Every prompt is bounded whatever the corpus size: documents reach the organisation step as
@@ -2683,24 +2684,38 @@ def shared_entry_rejection(
 @dataclass(frozen=True)
 class GlossaryBatch:
     """The entries a checked answer keeps for one batch, and what the check left out of that
-    answer to keep them (`GlossaryOmissions`)."""
+    answer to keep them: the distinct dropped citation IDs per sense, the dropped senses (both
+    counted for a dropped term too), and the given terms, by index in the batch, left without
+    an entry because none of their citations held a form their entry publishes, or because
+    the rerun gave one that `check_glossary` let abstain no senses (`ungrounded`)."""
 
     entries: tuple[GlossaryEntry, ...]
-    omitted: GlossaryOmissions
+    citations: int
+    senses: int
+    ungrounded: frozenset[int]
 
 
 def check_glossary(
-    draft: GlossaryDraft, clusters: Sequence[TermCluster], view: CorpusView
+    draft: GlossaryDraft,
+    clusters: Sequence[TermCluster],
+    view: CorpusView,
+    *,
+    may_abstain: frozenset[int] = frozenset(),
 ) -> Checked[GlossaryBatch]:
     """Every given term gets one entry of its own with at least one sense, and every sense
     cites at least one section as drafted; otherwise the answer is rejected. A cited ID that
     is no citable section, or whose section holds neither the entry's term nor an alias it
     publishes, is a rejection that reduces the answer: once the rerun is used, the citation is
-    dropped, then a sense left without citations, then an entry left without senses."""
+    dropped, then a sense left without citations, then an entry left without senses.
+
+    `may_abstain` holds the given terms, by index, that the first answer's check left
+    ungrounded. The rerun's entry for one of them may have no senses: the term is left out
+    without a rejection, as ungrounded."""
     rejections: list[str] = []
     structural = False
     entries: list[GlossaryEntry] = []
-    dropped_citations = dropped_senses = dropped_terms = 0
+    dropped_citations = dropped_senses = 0
+    ungrounded: set[int] = set()
     answered: set[int] = set()
     for entry in draft.entries:
         aliases = canonical_aliases(entry.term, entry.aliases)
@@ -2721,6 +2736,9 @@ def check_glossary(
                 " several senses"
             )
         answered.add(owners[0])
+        if not entry.senses and owners[0] in may_abstain:
+            ungrounded.add(owners[0])
+            continue
         if not entry.senses:
             structural = True
             rejections.append(f"entry {entry.term!r} has no senses")
@@ -2757,16 +2775,14 @@ def check_glossary(
                 )
             )
         else:
-            dropped_terms += 1
+            ungrounded.add(owners[0])
     for index, cluster in enumerate(clusters):
         if index not in answered:
             structural = True
             rejections.append(f"no entry for the term {cluster.term!r}")
     if structural:
         return Checked.reject(rejections)
-    batch = GlossaryBatch(
-        tuple(entries), GlossaryOmissions(dropped_citations, dropped_senses, dropped_terms)
-    )
+    batch = GlossaryBatch(tuple(entries), dropped_citations, dropped_senses, frozenset(ungrounded))
     return Checked.reduce(rejections, batch) if rejections else Checked.accept(batch)
 
 
@@ -2791,10 +2807,18 @@ def write_glossary(
     batches = glossary_batches(term_clusters(view))
 
     def write(batch: tuple[TermCluster, ...]) -> GlossaryBatch:
+        # Empty until a structurally valid first answer is checked, so only the rerun may
+        # abstain, and only for the terms that answer left ungrounded.
+        ungrounded: frozenset[int] = frozenset()
+
+        def check(draft: GlossaryDraft) -> Checked[GlossaryBatch]:
+            nonlocal ungrounded
+            checked = check_glossary(draft, batch, view, may_abstain=ungrounded)
+            ungrounded = checked.result.ungrounded if checked.result is not None else frozenset()
+            return checked
+
         return generate_checked(
-            "glossary",
-            lambda feedback: gateway.run(WriteGlossary(batch, feedback)),
-            lambda draft: check_glossary(draft, batch, view),
+            "glossary", lambda feedback: gateway.run(WriteGlossary(batch, feedback)), check
         )
 
     written = pool.map(write, batches)
@@ -2837,9 +2861,9 @@ def write_glossary(
         len(demoted),
         sum(p is None for p in verdicts),
         GlossaryOmissions(
-            sum(b.omitted.citations for b in written),
-            sum(b.omitted.senses for b in written),
-            sum(b.omitted.terms for b in written),
+            sum(b.citations for b in written),
+            sum(b.senses for b in written),
+            sum(len(b.ungrounded) for b in written),
         ),
     )
 

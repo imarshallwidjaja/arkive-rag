@@ -584,8 +584,9 @@ output without failing. The build report counts three of them: an observation
 or feedback lesson whose quote is still unlocated after its rerun, a glossary
 definition the support check does not confirm, and a feedback lesson it does
 not confirm. The fourth, a glossary citation still unmatched after its rerun
-(with a sense or term it leaves without citations), is counted only in the
-`build` output.
+(with a sense or term it leaves without citations, or a term the rerun gives
+no senses after the first answer's citations of it all failed), is counted
+only in the `build` output.
 
 Every induction prompt, instructions and request text together, stays within
 90,000 characters (`MAX_PROMPT_CHARS`, about 30k tokens) on a corpus of any
@@ -924,15 +925,25 @@ note verbatim. No step caps how many deliverable types a corpus has.
    rejection also names up to three of that term's given aliases that the
    entry published only in parts, such as a compound alias split at its
    comma, to be published whole. Missing, duplicate, shared and unknown
-   terms, an entry without senses and a sense drafted without citations
-   reject the answer, also after the rerun. A cited ID that is no citable
+   terms, an entry without senses (with one exception below) and a sense
+   drafted without citations reject the answer, also after the rerun. A cited ID that is no citable
    section, or whose section holds none of the entry's forms, is the one
    rejection that reduces the rerun's answer instead (`Checked.reduce`): it
    is dropped, a sense left without citations is dropped, and an entry left
    without senses is dropped, even when it is the batch's only entry. Matching
-   is not relaxed for this. `GlossaryOmissions` counts the distinct dropped
+   is not relaxed for this. An entry without senses passes in one case. The
+   first answer passed the structural checks, and the check rejected every
+   citation that answer gave a term, so that answer would have dropped the
+   term. The rerun may then answer that term with a named entry that has no
+   senses. The check matches the entry to the term by its forms, whatever its
+   position in the answer, and leaves the term out without a rejection. An entry
+   without senses for any other term, or after a first answer that failed the
+   structural checks, still rejects the answer. The rerun request is
+   unchanged and does not mention this case.
+   `GlossaryOmissions` counts the distinct dropped
    IDs per sense, the dropped senses and the dropped terms, counting the
-   citations and senses of a dropped term too. Only the answer the build keeps
+   citations and senses of a dropped term too; a term left out without senses
+   counts as one dropped term and no citations or senses. Only the answer the build keeps
    is counted: a rerun that fixes every citation drops nothing. `build` prints
    the counts after the snapshot is written, on a line of their own after the
    build report. The snapshot does not store them, so `inspect` and the MCP
