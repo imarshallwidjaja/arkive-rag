@@ -44,7 +44,7 @@ from typer.testing import CliRunner
 
 from arkive_rag import __version__, cli
 from arkive_rag.cli import app
-from arkive_rag.compiler import encode_page_image
+from arkive_rag.compiler import compile_corpus, encode_page_image
 from arkive_rag.induction import WriteGlossary
 from arkive_rag.models import (
     ArkiveError,
@@ -85,6 +85,7 @@ from arkive_rag.snapshot import (
     QueryEmbedder,
     TopicSnapshot,
     response_text,
+    write_snapshot,
 )
 from tests.support import (
     BATHYMETRY_CORPUS,
@@ -254,6 +255,52 @@ def test_mcp_session_exercises_every_tool_across_isolated_topics(
     (entry,) = data(lat)["matches"]
     assert entry["aliases"] == ["lowest astronomical tide"]
     assert entry["senses"][0]["citations"] == [f"{HARBOUR_MEMO}_sec_003"]
+
+
+def test_topic_guides_are_prepared_when_the_server_is_created(
+    snapshots: tuple[Path, Path], tmp_path: Path
+) -> None:
+    """A guide call must never wait on the snapshot connection, which a cold search can hold
+    for seconds: with every served connection closed after the server is created, each guide
+    still equals the one a separately opened snapshot builds, a topic whose guide does not fit
+    fails alone, and unknown topics still fail."""
+    corpus_dir = tmp_path / "oversized-title"
+    corpus_dir.mkdir()
+    (corpus_dir / "memo.md").write_text("# Memo\n\nGauge datum.", encoding="utf-8")
+    oversized = tmp_path / "oversized-title.arkive.db"
+    write_snapshot(
+        compile_corpus(corpus_dir, FakeGateway(), topic="long-title", title="X" * 45_001),
+        oversized,
+    )
+    paths = (*snapshots, oversized)
+    expected: dict[str, Any] = {}
+    for path in paths:
+        with TopicSnapshot.open(path) as snapshot:
+            if snapshot.topic == "long-title":
+                with pytest.raises(SnapshotIntegrityError) as raised:
+                    snapshot.guide()
+                expected[snapshot.topic] = str(raised.value)
+            else:
+                expected[snapshot.topic] = snapshot.guide().model_dump(mode="json")
+
+    async def run() -> list[CallToolResult]:
+        with TopicCatalog(paths) as catalog:
+            server = create_mcp_server(catalog)
+            for snapshot in catalog.snapshots:
+                snapshot.close()
+            async with Client(server) as client:
+                return [
+                    await client.call_tool("get_topic_guide", {"topic": topic})
+                    for topic in ("bathymetry", "long-title", "soils", "long-title", "missing")
+                ]
+
+    marine, long_title, soils, again, missing = anyio.run(run)
+    assert data(marine) == expected["bathymetry"]
+    assert data(soils) == expected["soils"]
+    assert "the topic guide does not fit one tool result" in expected["long-title"]
+    assert error_text(long_title) == error_text(again)
+    assert error_text(long_title).endswith(expected["long-title"])
+    assert "unknown topic 'missing'" in error_text(missing)
 
 
 def test_mcp_errors_name_valid_options_and_offline_search_explains_itself(

@@ -1553,8 +1553,17 @@ local packs are not staged by accident.
   values per facet as fit, then glossary terms in order;
   `omitted_deliverable_types`, `omitted_curator_notes`,
   `omitted_facet_values` and `omitted_glossary_terms` count what was left
-  out. The build keeps the guide text within 24,000 bytes, so a valid
-  snapshot's guide always fits.
+  out. The build keeps the guide text within 24,000 bytes
+  (`MAX_GUIDE_MARKDOWN_BYTES`). The whole response, including the topic title,
+  must fit in 45,000 bytes (`RESPONSE_MAX_BYTES`). When even the guide with
+  every optional part left out is larger, `guide()` raises
+  `SnapshotIntegrityError`; a very long `--title` can cause this. The MCP server
+  builds each served topic's guide once when it starts, so `get_topic_guide`
+  never reads the snapshot and never waits behind a search holding its
+  connection. When a topic's guide raises `SnapshotIntegrityError`, the server
+  keeps the error message and still starts. Each `get_topic_guide` call for
+  that topic returns the message as an error. The other topics serve their
+  guides as usual.
 
 ### Drafting packet
 

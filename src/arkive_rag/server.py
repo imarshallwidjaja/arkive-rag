@@ -25,6 +25,7 @@ from arkive_rag.models import (
     NotFoundError,
     SearchResult,
     SectionReadView,
+    SnapshotIntegrityError,
     TableQueryResult,
     TopicGuide,
     TopicPage,
@@ -158,6 +159,15 @@ def create_mcp_server(
     advertises no change notifications to 2026-07-28 clients and answers
     `subscriptions/listen` with Method not found instead of holding a stream open."""
     skills = SkillsExtension(skill_sources) if skill_sources else None
+    # Each guide is bounded and the catalog never changes, so build them now: a guide call
+    # must not queue on the snapshot connection behind a cold search. A guide that cannot be
+    # built keeps its error message, so only that topic's guide calls fail.
+    guides: dict[str, TopicGuide | str] = {}
+    for snapshot in catalog.snapshots:
+        try:
+            guides[snapshot.topic] = snapshot.guide()
+        except SnapshotIntegrityError as exc:
+            guides[snapshot.topic] = str(exc)
     server = MCPServer(
         name="arkive-rag",
         instructions=server_instructions(catalog) + (skills.instructions if skills else ""),
@@ -176,7 +186,10 @@ def create_mcp_server(
     def get_topic_guide(topic: str) -> Annotated[CallToolResult, TopicGuide]:
         """Topic overview, curator notes, facet definitions, glossary terms and type counts."""
         with _as_tool_errors():
-            return _structured(catalog.get(topic).guide())
+            guide = guides[catalog.get(topic).topic]
+            if isinstance(guide, str):
+                raise ToolError(guide)
+            return _structured(guide)
 
     @server.tool()
     def prepare_draft(
