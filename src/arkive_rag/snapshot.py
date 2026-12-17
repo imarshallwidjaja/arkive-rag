@@ -978,7 +978,22 @@ class TopicSnapshot:
         if pending:
             raise SnapshotIntegrityError(f"{self.path}: missing chunk embeddings")
         self._matrix.flags.writeable = False
-        self._chunk_index = {c.chunk_id: i for i, c in enumerate(self._chunks)}
+        # Searches match FTS rowids, so a cold query never reads chunks_fts_content pages for the
+        # chunk ID of each match. A stored row without a source chunk maps to None and never ranks.
+        index = {c.chunk_id: i for i, c in enumerate(self._chunks)}
+        self._fts_index: dict[int, int | None] = {
+            rowid: index.get(chunk_id)
+            for rowid, chunk_id in db.execute("SELECT rowid, chunk_id FROM chunks_fts")
+        }
+
+    def _fts_chunk(self, rowid: int) -> int | None:
+        """The `self._chunks` index of a full-text match, or None for a row without a source."""
+        try:
+            return self._fts_index[rowid]
+        except KeyError:
+            raise SnapshotIntegrityError(
+                f"{self.path}: full-text match {rowid} has no stored row"
+            ) from None
 
     def _document_info(self, path: Path, row: sqlite3.Row) -> DocumentInfo:
         """One `documents` row as a DocumentInfo. A calendar date and its basis come together,
@@ -2060,15 +2075,14 @@ class TopicSnapshot:
         # Joining each match to chunks would read pages containing the embedding BLOBs.
         # Only matches with a source chunk participate, and scope precedes the depth limit.
         with self._cursor(
-            "SELECT chunk_id, bm25(chunks_fts, 0.0, 10.0, 2.0) FROM chunks_fts"
+            "SELECT rowid, bm25(chunks_fts, 0.0, 10.0, 2.0) FROM chunks_fts"
             " WHERE chunks_fts MATCH ?",
             (fts_query,),
         ) as rows:
             matches = (
                 (score, i)
-                for chunk_id, score in rows
-                if (i := self._chunk_index.get(chunk_id)) is not None
-                and self._chunks[i].doc_id in allowed
+                for rowid, score in rows
+                if (i := self._fts_chunk(rowid)) is not None and self._chunks[i].doc_id in allowed
             )
             best = heapq.nsmallest(CHANNEL_DEPTH, matches)
         return {i: rank for rank, (_, i) in enumerate(best, start=1)}
@@ -2397,10 +2411,10 @@ class TopicSnapshot:
         families: set[str] = set()
         sections: set[str] = set()
         with self._cursor(
-            "SELECT chunk_id FROM chunks_fts WHERE chunks_fts MATCH ?", (f'"{word}"',)
+            "SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH ?", (f'"{word}"',)
         ) as rows:
-            for (chunk_id,) in rows:
-                index = self._chunk_index.get(chunk_id)
+            for (rowid,) in rows:
+                index = self._fts_chunk(rowid)
                 if index is None:
                     continue
                 chunk = self._chunks[index]

@@ -1287,7 +1287,8 @@ def test_lexical_and_rare_word_scans_do_not_read_payload_tables(snapshot: TopicS
     assert snapshot._lexical_ranks("rainfall", frozenset(d.doc_id for d in documents))
     assert "rainfall" in snapshot._draft_terms("rainfall", documents)[1]
     assert "chunks_fts" in reads
-    assert not reads.intersection({"chunks", "documents"})
+    # chunks_fts_content holds each match's text beside its chunk ID; a cold read pulls its pages.
+    assert not reads.intersection({"chunks", "documents", "chunks_fts_content"})
 
 
 def test_search_results_stay_within_the_response_bound(tmp_path: Path) -> None:
@@ -1476,6 +1477,22 @@ def test_sqlite_errors_after_opening_are_integrity_errors(tmp_path: Path) -> Non
             db.execute("DELETE FROM document_attributes")
         with pytest.raises(SnapshotIntegrityError, match="attribute count changed"):
             snap.list_documents_page()
+
+
+def test_a_full_text_match_without_its_stored_row_is_an_integrity_error(tmp_path: Path) -> None:
+    path = compile_snapshot(tmp_path, BATHYMETRY_CORPUS)
+    # The index still lists the match, but the row that names its chunk is gone.
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute(
+            "DELETE FROM chunks_fts_content WHERE id ="
+            " (SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH 'rainfall' LIMIT 1)"
+        )
+    with TopicSnapshot.open(path) as snap:
+        documents = snap.list_documents()
+        with pytest.raises(SnapshotIntegrityError, match="has no stored row"):
+            snap._lexical_ranks("rainfall", frozenset(d.doc_id for d in documents))
+        with pytest.raises(SnapshotIntegrityError, match="has no stored row"):
+            snap._draft_terms("rainfall", documents)
 
 
 # Drafting packets.

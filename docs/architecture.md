@@ -1405,10 +1405,13 @@ local packs are not staged by accident.
   ranking adds `1 / (60 + rank)` to a chunk's score), each taking its top 300
   chunks (`CHANNEL_DEPTH`):
   - BM25 over `chunks_fts`, weighting content 10 and breadcrumb 2.
-    The reader streams matching chunk IDs and scores from the index. It looks
-    up each chunk's document in memory and applies the scope before retaining
-    the best 300 matches. This keeps the pages containing embeddings out of
-    the lexical scan. Drafting uses the same ID lookup for rare words and
+    The reader streams matching FTS rowids and scores from the index. `open`
+    maps each FTS rowid to its chunk once, so a query looks up each match's
+    chunk and document in memory and applies the scope before retaining the
+    best 300 matches. A match without a source chunk never ranks, and a match
+    whose stored row is missing raises `SnapshotIntegrityError`. This keeps
+    the pages containing embeddings, and the FTS copy of the chunk text, out
+    of the lexical scan. Drafting uses the same rowid lookup for rare words and
     stops checking a word once too many eligible families hold it.
     `build_fts5_query` quotes every letter-and-digit token (`_` separates
     tokens, as in the `unicode61` tokenizer) and adds adjacent-token phrases,
